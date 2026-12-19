@@ -1,0 +1,186 @@
+use std::{
+    bench::{Bencher, black_box},
+    cmp,
+    io::{self, AsyncRead, AsyncWrite, ReadBuf},
+    pin::Pin,
+    task::{Context, Poll, block_on},
+};
+
+use websocket::{Config, Message, Role, WebSocket};
+
+struct MemStream<'a> {
+    frame: &'a [u8],
+    pos: usize,
+    capture: bool,
+    out: Vec<u8>,
+    written: usize,
+}
+
+impl<'a> MemStream<'a> {
+    fn sink() -> MemStream<'static> {
+        MemStream {
+            frame: &[],
+            pos: 0,
+            capture: false,
+            out: Vec::new(),
+            written: 0,
+        }
+    }
+
+    fn capture() -> MemStream<'static> {
+        MemStream {
+            frame: &[],
+            pos: 0,
+            capture: true,
+            out: Vec::new(),
+            written: 0,
+        }
+    }
+
+    fn cyclic(frame: &'a [u8]) -> MemStream<'a> {
+        MemStream {
+            frame,
+            pos: 0,
+            capture: false,
+            out: Vec::new(),
+            written: 0,
+        }
+    }
+}
+
+impl<'a> Unpin for MemStream<'a> {}
+
+impl<'a> AsyncRead for MemStream<'a> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        let this = Pin::get_mut(self);
+        if this.frame.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let n = cmp::min(this.frame.len() - this.pos, buf.remaining());
+        buf.put_slice(&this.frame[this.pos..this.pos + n]);
+        this.pos += n;
+        if this.pos == this.frame.len() {
+            this.pos = 0;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<'a> AsyncWrite for MemStream<'a> {
+    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = Pin::get_mut(self);
+        if this.capture {
+            this.out.extend_from_slice(buf);
+        } else {
+            this.written = this.written.wrapping_add(buf.len());
+        }
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn make_binary_payload(len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(((i * 31) ^ (i >> 3)) as u8);
+    }
+    out
+}
+
+fn encode_wire_binary(role: Role, payload: &[u8]) -> Vec<u8> {
+    let mut ws = WebSocket::from_raw_socket(MemStream::capture(), role, Config::default());
+    block_on(ws.send_binary(payload)).unwrap();
+    ws.into_inner().out
+}
+
+fn encode_wire_text(role: Role, text: &str) -> Vec<u8> {
+    let mut ws = WebSocket::from_raw_socket(MemStream::capture(), role, Config::default());
+    block_on(ws.send_text(text)).unwrap();
+    ws.into_inner().out
+}
+
+#[bench]
+fn ws_encode_unmasked_4k(b: &mut Bencher) {
+    let payload = make_binary_payload(4096);
+    let mut ws = WebSocket::from_raw_socket(MemStream::sink(), Role::Server, Config::default());
+
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        block_on(ws.send_binary(black_box(payload.as_slice()))).unwrap();
+        black_box(ws.get_ref().written)
+    });
+}
+
+#[bench]
+fn ws_encode_masked_4k(b: &mut Bencher) {
+    let payload = make_binary_payload(4096);
+    let mut ws = WebSocket::from_raw_socket(MemStream::sink(), Role::Client, Config::default());
+
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        block_on(ws.send_binary(black_box(payload.as_slice()))).unwrap();
+        black_box(ws.get_ref().written)
+    });
+}
+
+#[bench]
+fn ws_decode_unmasked_4k(b: &mut Bencher) {
+    let payload = make_binary_payload(4096);
+    let wire = encode_wire_binary(Role::Server, payload.as_slice());
+    let mut ws = WebSocket::from_raw_socket(
+        MemStream::cyclic(wire.as_slice()),
+        Role::Client,
+        Config::default(),
+    );
+
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| match block_on(ws.read()).unwrap().unwrap() {
+        Message::Binary(data) => black_box(data.len()),
+        _ => panic!("expected binary frame"),
+    });
+}
+
+#[bench]
+fn ws_decode_masked_4k(b: &mut Bencher) {
+    let payload = make_binary_payload(4096);
+    let wire = encode_wire_binary(Role::Client, payload.as_slice());
+    let mut ws = WebSocket::from_raw_socket(
+        MemStream::cyclic(wire.as_slice()),
+        Role::Server,
+        Config::default(),
+    );
+
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| match block_on(ws.read()).unwrap().unwrap() {
+        Message::Binary(data) => black_box(data.len()),
+        _ => panic!("expected binary frame"),
+    });
+}
+
+#[bench]
+fn ws_decode_masked_text_4k(b: &mut Bencher) {
+    let text = "hello websocket benchmark message with utf-8: café 日本語 🚀\n".repeat(64);
+    let wire = encode_wire_text(Role::Client, text.as_str());
+    let mut ws = WebSocket::from_raw_socket(
+        MemStream::cyclic(wire.as_slice()),
+        Role::Server,
+        Config::default(),
+    );
+
+    b.set_bytes(text.len() as u64);
+    b.iter(|| match block_on(ws.read()).unwrap().unwrap() {
+        Message::Text(s) => black_box(s.len()),
+        _ => panic!("expected text frame"),
+    });
+}

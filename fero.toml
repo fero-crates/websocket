@@ -1,0 +1,16 @@
+[package]
+name = "websocket"
+version = "0.1.0"
+description = "Async RFC 6455 WebSocket client and server over TCP and TLS"
+license = "MIT"
+repository = "https://github.com/fero-crates/websocket"
+authors = ["Fero Contributors"]
+categories = ["network-programming", "asynchronous", "web-programming"]
+keywords = ["websocket", "ws", "wss", "rfc6455", "async"]
+
+[dependencies]
+base64 = "0.1.0"
+crypto = "0.1.1"
+rand = "0.1.1"
+tls = "0.1.0"
+url = "0.1.1"

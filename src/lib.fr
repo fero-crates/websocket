@@ -1,0 +1,903 @@
+//! Async RFC 6455 WebSocket client and server over TCP and TLS.
+//!
+//! This crate provides:
+//!
+//! - [`connect`] and [`connect_with_config`] to establish client connections
+//!   over `ws://` (plain TCP) and `wss://` (TLS over TCP), returning a
+//!   [`WebSocket<Stream>`] and [`HandshakeResponse`].
+//! - [`client_async`] to perform a client handshake over any `AsyncRead +
+//!   AsyncWrite + Unpin` stream.
+//! - [`accept`], [`accept_with_config`], and [`accept_hdr`] to accept server
+//!   connections over any async stream, with optional request header
+//!   inspection, subprotocol selection, or handshake rejection.
+//! - [`WebSocket`] for reading and sending [`Message`] values with automatic
+//!   fragment reassembly, interleaved control frame handling, UTF-8 validation,
+//!   configurable size limits ([`Config`]), automatic Pong responses, and Clean
+//!   Close handshakes.
+//!
+//! # Examples
+//!
+//! Client:
+//!
+//! ```no_run
+//! use websocket::{Message, connect};
+//!
+//! async fn echo_client() -> Result<(), websocket::Error> {
+//!     let (mut ws, _resp) = connect("wss://echo.example.com/ws").await?;
+//!     ws.send_text("hello").await?;
+//!     if let Some(Message::Text(reply)) = ws.read().await? {
+//!         println!("{}", reply);
+//!     }
+//!     ws.close(None).await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! Server:
+//!
+//! ```no_run
+//! use std::net::TcpListener;
+//!
+//! use websocket::{Message, accept};
+//!
+//! async fn echo_server() -> Result<(), websocket::Error> {
+//!     let listener = TcpListener::bind("127.0.0.1:8080").await?;
+//!     let (tcp, _) = listener.accept().await?;
+//!     let mut ws = accept(tcp).await?;
+//!     while let Some(msg) = ws.read().await? {
+//!         if let Message::Text(text) = msg {
+//!             ws.send_text(text.as_str()).await?;
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! ```
+
+mod error;
+mod frame;
+mod handshake;
+
+use std::{
+    cmp,
+    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    marker::Unpin,
+    net::{IpAddr, SocketAddr, TcpStream, lookup_host},
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use rand::{RngCore, rngs::OsRng};
+use tls::{TlsConnector, TlsStream};
+use url::{Host, Url};
+
+pub use crate::{
+    error::Error,
+    frame::{CloseFrame, Message, close_code},
+    handshake::{ClientRequest, HandshakeResponse, ServerRequest, compute_accept_key},
+};
+use crate::{
+    frame::{
+        MAX_CONTROL_PAYLOAD, OP_BINARY, OP_CLOSE, OP_CONT, OP_PING, OP_PONG, OP_TEXT, apply_mask,
+        encode_close_payload, encode_frame_into, is_control_opcode, is_valid_opcode,
+        parse_close_payload,
+    },
+    handshake::{
+        build_client_request, build_http_error_response, build_server_accept_response,
+        parse_client_request, parse_server_response, read_http_head,
+    },
+};
+
+/// Configuration for a [`WebSocket`] connection.
+///
+/// The [`Default`] configuration sets:
+///
+/// - `max_message_size`: `Some(64 * 1024 * 1024)` (64 MiB)
+/// - `max_frame_size`: `Some(16 * 1024 * 1024)` (16 MiB)
+/// - `auto_pong`: `true`
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Config {
+    /// Maximum allowed total size of a single (possibly fragmented) message in
+    /// bytes, or `None` for no limit.
+    pub max_message_size: Option<usize>,
+    /// Maximum allowed payload size of a single WebSocket frame in bytes, or
+    /// `None` for no limit.
+    pub max_frame_size: Option<usize>,
+    /// When `true`, incoming Ping frames automatically trigger a matching Pong
+    /// reply before [`WebSocket::read`] returns [`Message::Ping`].
+    pub auto_pong: bool,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            max_message_size: Some(64 * 1024 * 1024),
+            max_frame_size: Some(16 * 1024 * 1024),
+            auto_pong: true,
+        }
+    }
+}
+
+/// Transport stream returned by [`connect`] and [`connect_with_config`]:
+/// either a plain TCP socket (`ws://`) or a TLS-encrypted TCP socket
+/// (`wss://`).
+pub enum Stream {
+    /// Unencrypted TCP connection (`ws://`).
+    Plain(TcpStream),
+    /// TLS-encrypted TCP connection (`wss://`).
+    Tls(TlsStream<TcpStream>),
+}
+
+impl Unpin for Stream {}
+
+impl Stream {
+    /// Returns the local socket address of the underlying TCP stream.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Stream::Plain(s) => s.local_addr(),
+            Stream::Tls(s) => s.get_ref().local_addr(),
+        }
+    }
+
+    /// Returns the remote peer socket address of the underlying TCP stream.
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Stream::Plain(s) => s.peer_addr(),
+            Stream::Tls(s) => s.get_ref().peer_addr(),
+        }
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        match Pin::get_mut(self) {
+            Stream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Stream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match Pin::get_mut(self) {
+            Stream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Stream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        match Pin::get_mut(self) {
+            Stream::Plain(s) => Pin::new(s).poll_flush(cx),
+            Stream::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        match Pin::get_mut(self) {
+            Stream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Stream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// The endpoint role of a WebSocket connection, controlling frame masking.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    /// Client endpoint: outgoing frames are masked; incoming frames must be unmasked.
+    Client,
+    /// Server endpoint: outgoing frames are unmasked; incoming frames must be masked.
+    Server,
+}
+
+/// An asynchronous RFC 6455 WebSocket connection over an arbitrary async
+/// stream.
+pub struct WebSocket<S> {
+    stream: S,
+    role: Role,
+    config: Config,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    write_buf: Vec<u8>,
+    frag_opcode: Option<u8>,
+    frag_buf: Vec<u8>,
+    close_sent: bool,
+    close_received: bool,
+}
+
+impl<S> WebSocket<S> {
+    /// Creates a [`WebSocket`] directly from an already-upgraded stream.
+    ///
+    /// Prefer [`connect`], [`client_async`], [`accept`], or [`accept_hdr`] for
+    /// standard RFC 6455 handshakes.
+    pub fn from_raw_socket(stream: S, role: Role, config: Config) -> WebSocket<S> {
+        WebSocket::from_parts(stream, role, config, Vec::new())
+    }
+
+    pub(crate) fn from_parts(
+        stream: S,
+        role: Role,
+        config: Config,
+        leftover: Vec<u8>,
+    ) -> WebSocket<S> {
+        WebSocket {
+            stream,
+            role,
+            config,
+            read_buf: leftover,
+            read_pos: 0,
+            write_buf: Vec::new(),
+            frag_opcode: None,
+            frag_buf: Vec::new(),
+            close_sent: false,
+            close_received: false,
+        }
+    }
+
+    /// Returns a shared reference to the underlying stream.
+    pub fn get_ref(&self) -> &S {
+        &self.stream
+    }
+
+    /// Returns a mutable reference to the underlying stream.
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
+    /// Consumes the WebSocket and returns the underlying stream.
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
+    /// Ensures at least `needed` unread bytes are available in `self.read_buf`.
+    ///
+    /// Returns `Ok(true)` if `needed` bytes are available, `Ok(false)` if clean
+    /// EOF occurred with zero buffered bytes, or
+    /// `Err(Error::Io(UnexpectedEof))` if EOF occurred after partial bytes
+    /// were already buffered.
+    async fn ensure_bytes(&mut self, needed: usize) -> Result<bool, Error> {
+        if needed == 0 {
+            return Ok(true);
+        }
+        loop {
+            let avail = self.read_buf.len() - self.read_pos;
+            if avail >= needed {
+                return Ok(true);
+            }
+            if self.read_pos > 0 {
+                if self.read_pos == self.read_buf.len() {
+                    self.read_buf.clear();
+                    self.read_pos = 0;
+                } else if self.read_pos >= 4096 {
+                    let tail = self.read_buf[self.read_pos..].to_vec();
+                    self.read_buf = tail;
+                    self.read_pos = 0;
+                }
+            }
+            let old_len = self.read_buf.len();
+            let want = cmp::max(4096, cmp::min(needed - (old_len - self.read_pos), 65536));
+            self.read_buf.resize(old_len + want, 0u8);
+            let n = match self
+                .stream
+                .read(&mut self.read_buf.as_mut_slice()[old_len..])
+                .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    self.read_buf.truncate(old_len);
+                    return Err(Error::Io(e));
+                }
+            };
+            self.read_buf.truncate(old_len + n);
+            if n == 0 {
+                if self.read_buf.len() == self.read_pos {
+                    return Ok(false);
+                }
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading WebSocket frame",
+                )));
+            }
+        }
+    }
+
+    async fn read_exact_header_bytes(&mut self, needed: usize) -> Result<(), Error> {
+        if !self.ensure_bytes(needed).await? {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF in WebSocket frame header",
+            )));
+        }
+        Ok(())
+    }
+
+    async fn read_payload(&mut self, len: usize) -> Result<Vec<u8>, Error> {
+        let mut payload = Vec::new();
+        if len == 0 {
+            return Ok(payload);
+        }
+        payload.resize(len, 0u8);
+        let avail = self.read_buf.len() - self.read_pos;
+        let mut got = cmp::min(len, avail);
+        if got > 0 {
+            payload.as_mut_slice()[..got]
+                .copy_from_slice(&self.read_buf.as_slice()[self.read_pos..self.read_pos + got]);
+            self.read_pos += got;
+            if self.read_pos == self.read_buf.len() {
+                self.read_buf.clear();
+                self.read_pos = 0;
+            }
+        }
+        while got < len {
+            let n = self.stream.read(&mut payload.as_mut_slice()[got..]).await?;
+            if n == 0 {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading WebSocket payload",
+                )));
+            }
+            got += n;
+        }
+        Ok(payload)
+    }
+
+    async fn write_frame(&mut self, opcode: u8, fin: bool, payload: &[u8]) -> Result<(), Error> {
+        let mask = match self.role {
+            Role::Client => {
+                let mut key = [0u8; 4];
+                OsRng.fill_bytes(&mut key);
+                Some(key)
+            }
+            Role::Server => None,
+        };
+        self.write_buf.clear();
+        encode_frame_into(&mut self.write_buf, opcode, fin, mask, payload);
+        self.stream.write_all(self.write_buf.as_slice()).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// Reads the next complete [`Message`] from the connection.
+    ///
+    /// - Reassembles fragmented Text and Binary messages automatically.
+    /// - Handles interleaved control frames (`Ping`, `Pong`, `Close`) inside
+    ///   fragmented messages per RFC 6455 section 5.4.
+    /// - Automatically replies with a `Pong` when receiving a `Ping` if
+    ///   [`Config::auto_pong`] is enabled.
+    /// - Automatically echoes a `Close` frame when receiving an unsolicited
+    ///   `Close` frame, returns `Ok(Some(Message::Close(...)))`, and returns
+    ///   `Ok(None)` on subsequent calls or clean EOF.
+    pub async fn read(&mut self) -> Result<Option<Message>, Error> {
+        if self.close_received {
+            return Ok(None);
+        }
+        loop {
+            if !self.ensure_bytes(2).await? {
+                if self.frag_opcode.is_some() {
+                    return Err(Error::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed in the middle of a fragmented message",
+                    )));
+                }
+                self.close_received = true;
+                return Ok(None);
+            }
+            let b0 = self.read_buf[self.read_pos];
+            let b1 = self.read_buf[self.read_pos + 1];
+            self.read_pos += 2;
+
+            let fin = (b0 & 0x80) != 0;
+            let rsv = b0 & 0x70;
+            if rsv != 0 {
+                return Err(Error::Protocol(
+                    format!(
+                    "non-zero RSV bits (0x{:02x}) without negotiated extension",
+                    rsv
+                ),
+                ));
+            }
+            let opcode = b0 & 0x0F;
+            if !is_valid_opcode(opcode) {
+                return Err(Error::Protocol(
+                    format!(
+                    "unknown or reserved opcode 0x{:x}",
+                    opcode
+                ),
+                ));
+            }
+
+            let masked = (b1 & 0x80) != 0;
+            match self.role {
+                Role::Server => {
+                    if !masked {
+                        return Err(Error::Protocol(
+                            "client-to-server frame must be masked".to_string(),
+                        ));
+                    }
+                }
+                Role::Client => {
+                    if masked {
+                        return Err(Error::Protocol(
+                            "server-to-client frame must not be masked".to_string(),
+                        ));
+                    }
+                }
+            }
+
+            let len7 = b1 & 0x7F;
+            let payload_len_u64: u64 = if len7 <= 125 {
+                len7 as u64
+            } else if len7 == 126 {
+                self.read_exact_header_bytes(2).await?;
+                let v = u16::from_be_bytes([
+                    self.read_buf[self.read_pos],
+                    self.read_buf[self.read_pos + 1],
+                ]);
+                self.read_pos += 2;
+                v as u64
+            } else {
+                self.read_exact_header_bytes(8).await?;
+                let p = self.read_pos;
+                let v = u64::from_be_bytes([
+                    self.read_buf[p],
+                    self.read_buf[p + 1],
+                    self.read_buf[p + 2],
+                    self.read_buf[p + 3],
+                    self.read_buf[p + 4],
+                    self.read_buf[p + 5],
+                    self.read_buf[p + 6],
+                    self.read_buf[p + 7],
+                ]);
+                self.read_pos += 8;
+                if (v & 0x8000_0000_0000_0000u64) != 0 {
+                    return Err(Error::Protocol(
+                        "64-bit payload length must have most significant bit cleared".to_string(),
+                    ));
+                }
+                v
+            };
+
+            let control = is_control_opcode(opcode);
+            if control {
+                if !fin {
+                    return Err(Error::Protocol(
+                        "control frame must not be fragmented".to_string(),
+                    ));
+                }
+                if payload_len_u64 > MAX_CONTROL_PAYLOAD as u64 {
+                    return Err(Error::Protocol(
+                        format!(
+                        "control frame payload length {} exceeds 125 bytes",
+                        payload_len_u64
+                    ),
+                    ));
+                }
+            }
+
+            if payload_len_u64 > usize::MAX as u64 {
+                return Err(Error::Capacity(
+                    "frame payload length exceeds platform address space".to_string(),
+                ));
+            }
+            let payload_len = payload_len_u64 as usize;
+
+            if let Some(max_frame) = self.config.max_frame_size {
+                if payload_len > max_frame {
+                    return Err(Error::Capacity(
+                        format!(
+                        "frame length {} exceeds max_frame_size {}",
+                        payload_len, max_frame
+                    ),
+                    ));
+                }
+            }
+
+            if !control {
+                if let Some(max_msg) = self.config.max_message_size {
+                    let current = if opcode == OP_CONT {
+                        self.frag_buf.len()
+                    } else {
+                        0
+                    };
+                    if payload_len > max_msg || current > max_msg - payload_len {
+                        return Err(Error::Capacity(
+                            format!(
+                            "message length exceeds max_message_size {}",
+                            max_msg
+                        ),
+                        ));
+                    }
+                }
+            }
+
+            let mask_key: Option<[u8; 4]> = if masked {
+                self.read_exact_header_bytes(4).await?;
+                let p = self.read_pos;
+                let k = [
+                    self.read_buf[p],
+                    self.read_buf[p + 1],
+                    self.read_buf[p + 2],
+                    self.read_buf[p + 3],
+                ];
+                self.read_pos += 4;
+                Some(k)
+            } else {
+                None
+            };
+
+            let mut payload = self.read_payload(payload_len).await?;
+            if let Some(key) = mask_key {
+                apply_mask(payload.as_mut_slice(), key);
+            }
+
+            match opcode {
+                OP_PING => {
+                    if self.config.auto_pong && !self.close_sent {
+                        self.write_frame(OP_PONG, true, payload.as_slice()).await?;
+                    }
+                    return Ok(Some(Message::Ping(payload)));
+                }
+                OP_PONG => {
+                    return Ok(Some(Message::Pong(payload)));
+                }
+                OP_CLOSE => {
+                    let close_frame = parse_close_payload(payload.as_slice())?;
+                    self.close_received = true;
+                    if !self.close_sent {
+                        self.close_sent = true;
+                        let reply_payload = encode_close_payload(close_frame.as_ref())?;
+                        let _ = self
+                            .write_frame(OP_CLOSE, true, reply_payload.as_slice())
+                            .await;
+                    }
+                    return Ok(Some(Message::Close(close_frame)));
+                }
+                OP_TEXT | OP_BINARY => {
+                    if self.frag_opcode.is_some() {
+                        return Err(Error::Protocol(
+                            "received new data frame while fragmented message is in progress"
+                                .to_string(),
+                        ));
+                    }
+                    if fin {
+                        if opcode == OP_TEXT {
+                            let text = match String::from_utf8(payload) {
+                                Ok(s) => s,
+                                Err(_) => return Err(Error::Utf8),
+                            };
+                            return Ok(Some(Message::Text(text)));
+                        }
+                        return Ok(Some(Message::Binary(payload)));
+                    }
+                    self.frag_opcode = Some(opcode);
+                    self.frag_buf = payload;
+                }
+                OP_CONT => {
+                    let frag_op = match self.frag_opcode {
+                        Some(op) => op,
+                        None => {
+                            return Err(Error::Protocol(
+                                "unexpected continuation frame without initial fragment"
+                                    .to_string(),
+                            ));
+                        }
+                    };
+                    self.frag_buf.extend_from_slice(payload.as_slice());
+                    if fin {
+                        self.frag_opcode = None;
+                        let data = std::mem::take(&mut self.frag_buf);
+                        if frag_op == OP_TEXT {
+                            let text = match String::from_utf8(data) {
+                                Ok(s) => s,
+                                Err(_) => return Err(Error::Utf8),
+                            };
+                            return Ok(Some(Message::Text(text)));
+                        }
+                        return Ok(Some(Message::Binary(data)));
+                    }
+                }
+                _ => {
+                    return Err(Error::Protocol(format!("unexpected opcode 0x{:x}", opcode)));
+                }
+            }
+        }
+    }
+
+    /// Sends a [`Message`] over the WebSocket connection and flushes the
+    /// stream.
+    ///
+    /// Returns [`Error::AlreadyClosed`] if a Close frame has already been sent.
+    pub async fn send(&mut self, msg: Message) -> Result<(), Error> {
+        if self.close_sent {
+            return Err(Error::AlreadyClosed);
+        }
+        match msg {
+            Message::Text(text) => self.write_frame(OP_TEXT, true, text.as_bytes()).await,
+            Message::Binary(data) => self.write_frame(OP_BINARY, true, data.as_slice()).await,
+            Message::Ping(payload) => {
+                if payload.len() > MAX_CONTROL_PAYLOAD {
+                    return Err(Error::Protocol(
+                        "ping payload exceeds 125 bytes".to_string(),
+                    ));
+                }
+                self.write_frame(OP_PING, true, payload.as_slice()).await
+            }
+            Message::Pong(payload) => {
+                if payload.len() > MAX_CONTROL_PAYLOAD {
+                    return Err(Error::Protocol(
+                        "pong payload exceeds 125 bytes".to_string(),
+                    ));
+                }
+                self.write_frame(OP_PONG, true, payload.as_slice()).await
+            }
+            Message::Close(frame) => {
+                let payload = encode_close_payload(frame.as_ref())?;
+                self.write_frame(OP_CLOSE, true, payload.as_slice()).await?;
+                self.close_sent = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Sends a UTF-8 text message without allocating an extra `String`.
+    pub async fn send_text(&mut self, text: &str) -> Result<(), Error> {
+        if self.close_sent {
+            return Err(Error::AlreadyClosed);
+        }
+        self.write_frame(OP_TEXT, true, text.as_bytes()).await
+    }
+
+    /// Sends a binary message.
+    pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), Error> {
+        if self.close_sent {
+            return Err(Error::AlreadyClosed);
+        }
+        self.write_frame(OP_BINARY, true, data).await
+    }
+
+    /// Sends a Ping control frame (payload must be at most 125 bytes).
+    pub async fn ping(&mut self, payload: &[u8]) -> Result<(), Error> {
+        if self.close_sent {
+            return Err(Error::AlreadyClosed);
+        }
+        if payload.len() > MAX_CONTROL_PAYLOAD {
+            return Err(Error::Protocol(
+                "ping payload exceeds 125 bytes".to_string(),
+            ));
+        }
+        self.write_frame(OP_PING, true, payload).await
+    }
+
+    /// Sends a Close control frame with an optional status code and reason.
+    pub async fn close(&mut self, frame: Option<CloseFrame>) -> Result<(), Error> {
+        self.send(Message::Close(frame)).await
+    }
+}
+
+fn parse_ws_url(raw: &str) -> Result<(Url, bool, u16, String, String), Error> {
+    let url = match Url::parse(raw) {
+        Ok(u) => u,
+        Err(e) => return Err(Error::Url(e.to_string())),
+    };
+    let use_tls = match url.scheme() {
+        "ws" => false,
+        "wss" => true,
+        other => {
+            return Err(Error::Url(
+                format!(
+                "unsupported WebSocket scheme '{}'; expected 'ws' or 'wss'",
+                other
+            ),
+            ));
+        }
+    };
+    let host_str = match url.host_str() {
+        Some(h) if h.len() > 0 => h,
+        _ => return Err(Error::Url("WebSocket URL is missing a host".to_string())),
+    };
+    let port = match url.port_or_known_default() {
+        Some(p) => p,
+        None => return Err(Error::Url("WebSocket URL has no port".to_string())),
+    };
+    let host_header = match url.port() {
+        Some(explicit) => format!("{}:{}", host_str, explicit),
+        None => host_str.to_string(),
+    };
+    let mut target = url.path().to_string();
+    if target.len() == 0 {
+        target.push('/');
+    }
+    if let Some(q) = url.query() {
+        target.push('?');
+        target.push_str(q);
+    }
+    Ok((url, use_tls, port, host_header, target))
+}
+
+/// Connects to a `ws://` or `wss://` WebSocket URL using default [`Config`].
+///
+/// Opens a TCP connection (wrapped in TLS for `wss://`), performs the RFC 6455
+/// opening handshake, and returns the ready [`WebSocket<Stream>`] alongside the
+/// server's [`HandshakeResponse`].
+pub async fn connect(url: &str) -> Result<(WebSocket<Stream>, HandshakeResponse), Error> {
+    connect_with_config(ClientRequest::new(url), Config::default()).await
+}
+
+/// Connects to a WebSocket server with custom request headers, subprotocols,
+/// and [`Config`].
+pub async fn connect_with_config(
+    req: ClientRequest,
+    config: Config,
+) -> Result<(WebSocket<Stream>, HandshakeResponse), Error> {
+    let (url, use_tls, port, _host_header, _target) = parse_ws_url(req.url.as_str())?;
+
+    let addrs: Vec<SocketAddr> = match url.host() {
+        Some(Host::Domain(d)) => {
+            let iter = lookup_host((d, port)).await?;
+            iter.collect()
+        }
+        Some(Host::Ipv4(a)) => vec![SocketAddr::new(IpAddr::V4(a), port)],
+        Some(Host::Ipv6(a)) => vec![SocketAddr::new(IpAddr::V6(a), port)],
+        None => return Err(Error::Url("WebSocket URL is missing a host".to_string())),
+    };
+
+    let mut connected: Option<TcpStream> = None;
+    let mut last_err: Option<io::Error> = None;
+    for addr in addrs.iter() {
+        match TcpStream::connect(*addr).await {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    let tcp = match connected {
+        Some(s) => s,
+        None => match last_err {
+            Some(e) => return Err(Error::Io(e)),
+            None => {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no socket addresses resolved for host",
+                )));
+            }
+        },
+    };
+    let _ = tcp.set_nodelay(true);
+
+    let stream = if use_tls {
+        let mut builder = TlsConnector::builder();
+        builder.request_alpns(&["http/1.1"]);
+        let connector = match builder.build() {
+            Ok(c) => c,
+            Err(e) => return Err(Error::Tls(e.to_string())),
+        };
+        let tls_domain = match url.host() {
+            Some(Host::Domain(d)) => d.to_string(),
+            Some(Host::Ipv4(a)) => a.to_string(),
+            Some(Host::Ipv6(a)) => a.to_string(),
+            None => String::new(),
+        };
+        let tls_stream = match connector.connect(tls_domain.as_str(), tcp).await {
+            Ok(s) => s,
+            Err(e) => return Err(Error::Tls(e.to_string())),
+        };
+        Stream::Tls(tls_stream)
+    } else {
+        Stream::Plain(tcp)
+    };
+
+    client_async(req, stream, config).await
+}
+
+/// Performs an RFC 6455 client opening handshake over an already-connected
+/// async stream `S`.
+pub async fn client_async<S: AsyncRead + AsyncWrite + Unpin>(
+    req: ClientRequest,
+    mut stream: S,
+    config: Config,
+) -> Result<(WebSocket<S>, HandshakeResponse), Error> {
+    let (_url, _use_tls, _port, host_header, target) = parse_ws_url(req.url.as_str())?;
+
+    let mut nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce);
+    let key = BASE64_STANDARD.encode(&nonce);
+    let expected_accept = compute_accept_key(key.as_str());
+
+    let raw_req = build_client_request(&req, target.as_str(), host_header.as_str(), key.as_str())?;
+    stream.write_all(raw_req.as_slice()).await?;
+    stream.flush().await?;
+
+    let (head, leftover) = read_http_head(&mut stream).await?;
+    let resp = parse_server_response(
+        head.as_slice(),
+        expected_accept.as_str(),
+        req.protocols.as_slice(),
+    )?;
+
+    Ok((
+        WebSocket::from_parts(stream, Role::Client, config, leftover),
+        resp,
+    ))
+}
+
+/// Accepts an incoming server-side WebSocket connection with default
+/// [`Config`].
+pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(stream: S) -> Result<WebSocket<S>, Error> {
+    accept_with_config(stream, Config::default()).await
+}
+
+/// Accepts an incoming server-side WebSocket connection with the given
+/// [`Config`].
+pub async fn accept_with_config<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    config: Config,
+) -> Result<WebSocket<S>, Error> {
+    accept_hdr(stream, config, |_req: &ServerRequest| Ok(Vec::new())).await
+}
+
+/// Accepts an incoming server-side WebSocket connection while letting
+/// `on_request` inspect the client's HTTP Upgrade request.
+///
+/// `on_request` returns either:
+///
+/// - `Ok(extra_headers)` to accept the connection and append `extra_headers`
+///   (such as `("Sec-WebSocket-Protocol", "chat")`) to the `101 Switching
+///   Protocols` response, or
+/// - `Err((status, body))` to reject the handshake with an HTTP error response
+///   and return [`Error::Handshake`].
+pub async fn accept_hdr<S: AsyncRead + AsyncWrite + Unpin, F>(
+    mut stream: S,
+    config: Config,
+    on_request: F,
+) -> Result<WebSocket<S>, Error>
+where
+    F: FnOnce(&ServerRequest) -> Result<Vec<(String, String)>, (u16, String)>,
+{
+    let (head, leftover) = read_http_head(&mut stream).await?;
+    let (server_req, ws_key) = match parse_client_request(head.as_slice()) {
+        Ok(pair) => pair,
+        Err((status, extra_hdr, msg)) => {
+            let err_resp = build_http_error_response(status, extra_hdr, msg.as_str());
+            let _ = stream.write_all(err_resp.as_slice()).await;
+            let _ = stream.flush().await;
+            return Err(Error::Handshake(msg));
+        }
+    };
+
+    let extra_headers = match on_request(&server_req) {
+        Ok(hdrs) => hdrs,
+        Err((status, body)) => {
+            let err_resp = build_http_error_response(status, "", body.as_str());
+            let _ = stream.write_all(err_resp.as_slice()).await;
+            let _ = stream.flush().await;
+            return Err(Error::Handshake(
+                format!(
+                "handshake rejected by server ({}): {}",
+                status, body
+            ),
+            ));
+        }
+    };
+
+    let accept_key = compute_accept_key(ws_key.as_str());
+    let response_bytes =
+        build_server_accept_response(accept_key.as_str(), extra_headers.as_slice())?;
+    stream.write_all(response_bytes.as_slice()).await?;
+    stream.flush().await?;
+
+    Ok(WebSocket::from_parts(
+        stream,
+        Role::Server,
+        config,
+        leftover,
+    ))
+}

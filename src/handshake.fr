@@ -1,0 +1,654 @@
+//! RFC 6455 HTTP/1.1 Upgrade handshake helpers for clients and servers.
+
+use std::io::{AsyncRead, AsyncReadExt};
+
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use crypto::{Digest, sha1::Sha1};
+
+use crate::error::Error;
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// Computes the RFC 6455 section 1.3 `Sec-WebSocket-Accept` value for `key`.
+///
+/// Concatenates `key` with the RFC 6455 GUID, computes the SHA-1 digest, and
+/// returns the standard base64 encoding.
+///
+/// # Examples
+///
+/// ```
+/// use websocket::compute_accept_key;
+///
+/// assert_eq!(
+///     compute_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+///     "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+/// );
+/// ```
+pub fn compute_accept_key(key: &str) -> String {
+    let mut h = Sha1::new();
+    h.update(key.as_bytes());
+    h.update(WS_GUID.as_bytes());
+    let digest = h.finalize();
+    BASE64_STANDARD.encode(digest.as_slice())
+}
+
+/// Configuration for a client WebSocket opening handshake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientRequest {
+    /// Target `ws://` or `wss://` URL.
+    pub url: String,
+    /// Additional HTTP headers to include in the Upgrade request.
+    pub headers: Vec<(String, String)>,
+    /// Subprotocols to advertise in `Sec-WebSocket-Protocol` (in preference order).
+    pub protocols: Vec<String>,
+}
+
+impl ClientRequest {
+    /// Creates a new [`ClientRequest`] for `url` with no extra headers or
+    /// subprotocols.
+    pub fn new(url: &str) -> ClientRequest {
+        ClientRequest {
+            url: url.to_string(),
+            headers: Vec::new(),
+            protocols: Vec::new(),
+        }
+    }
+
+    /// Appends a custom HTTP header and returns `self`.
+    pub fn header(mut self, name: &str, value: &str) -> ClientRequest {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Appends a subprotocol to advertise and returns `self`.
+    pub fn protocol(mut self, protocol: &str) -> ClientRequest {
+        self.protocols.push(protocol.to_string());
+        self
+    }
+}
+
+/// The server's HTTP `101 Switching Protocols` response to a client handshake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandshakeResponse {
+    /// HTTP status code (always `101` for an accepted handshake).
+    pub status: u16,
+    /// HTTP response headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+}
+
+impl HandshakeResponse {
+    /// Returns the first header value matching `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find_header(self.headers.as_slice(), name)
+    }
+
+    /// Returns the negotiated `Sec-WebSocket-Protocol` header value, if any.
+    pub fn protocol(&self) -> Option<&str> {
+        self.header("Sec-WebSocket-Protocol")
+    }
+}
+
+/// A client's HTTP Upgrade request inspected by a server during
+/// [`accept_hdr`](crate::accept_hdr).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerRequest {
+    /// Request target path (including query string if present), such as `"/ws?room=1"`.
+    pub path: String,
+    /// HTTP request headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+}
+
+impl ServerRequest {
+    /// Returns the first header value matching `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find_header(self.headers.as_slice(), name)
+    }
+
+    /// Returns all subprotocols requested via `Sec-WebSocket-Protocol` headers.
+    pub fn protocols(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        for (k, v) in self.headers.iter() {
+            if eq_ignore_ascii_case(k.as_str(), "sec-websocket-protocol") {
+                for part in v.as_str().split(',') {
+                    let trimmed = trim_ows(part);
+                    if trimmed.len() > 0 {
+                        out.push(trimmed);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+pub(crate) fn eq_ignore_ascii_case(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        let ca = if ab[i] >= b'A' && ab[i] <= b'Z' {
+            ab[i] + 32
+        } else {
+            ab[i]
+        };
+        let cb = if bb[i] >= b'A' && bb[i] <= b'Z' {
+            bb[i] + 32
+        } else {
+            bb[i]
+        };
+        if ca != cb {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn trim_ows(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut start = 0;
+    let mut end = b.len();
+    while start < end && (b[start] == b' ' || b[start] == b'\t') {
+        start += 1;
+    }
+    while end > start && (b[end - 1] == b' ' || b[end - 1] == b'\t') {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+fn has_crlf_or_nul(s: &str) -> bool {
+    for b in s.as_bytes().iter() {
+        if *b == b'\r' || *b == b'\n' || *b == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    for (k, v) in headers.iter() {
+        if eq_ignore_ascii_case(k.as_str(), name) {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
+fn header_has_token(headers: &[(String, String)], name: &str, token: &str) -> bool {
+    for (k, v) in headers.iter() {
+        if eq_ignore_ascii_case(k.as_str(), name) {
+            for part in v.as_str().split(',') {
+                if eq_ignore_ascii_case(trim_ows(part), token) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn find_header_end(buf: &[u8], start_from: usize) -> Option<usize> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let mut i = start_from;
+    let limit = buf.len() - 3;
+    while i < limit {
+        if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Reads an HTTP/1.1 header block terminated by `\r\n\r\n`.
+///
+/// Returns `(head_without_terminator, leftover_bytes)` so any WebSocket frame
+/// bytes that arrived in the same TCP segment after the HTTP upgrade headers
+/// are preserved without loss.
+pub(crate) async fn read_http_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut scanned = 0usize;
+    let mut chunk = [0u8; 2048];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(Error::Handshake(
+                "connection closed before HTTP upgrade handshake completed".to_string(),
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(buf.as_slice(), scanned) {
+            let head = buf[..pos].to_vec();
+            let leftover = buf[pos + 4..].to_vec();
+            return Ok((head, leftover));
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(Error::Handshake(
+                "HTTP upgrade handshake headers exceed 64 KiB limit".to_string(),
+            ));
+        }
+        scanned = if buf.len() >= 3 { buf.len() - 3 } else { 0 };
+    }
+}
+
+fn parse_headers(lines: &[&str]) -> Result<Vec<(String, String)>, String> {
+    let mut headers = Vec::new();
+    for line in lines.iter() {
+        let line_str = *line;
+        if line_str.len() == 0 {
+            continue;
+        }
+        let colon = match line_str.find(':') {
+            Some(i) => i,
+            None => return Err("malformed HTTP header line (missing ':')".to_string()),
+        };
+        let name = trim_ows(&line_str[..colon]);
+        if name.len() == 0 {
+            return Err("empty HTTP header name".to_string());
+        }
+        let value = trim_ows(&line_str[colon + 1..]);
+        headers.push((name.to_string(), value.to_string()));
+    }
+    Ok(headers)
+}
+
+/// Builds the raw HTTP/1.1 Upgrade request bytes for a client handshake.
+pub(crate) fn build_client_request(
+    req: &ClientRequest,
+    target: &str,
+    default_host: &str,
+    key: &str,
+) -> Result<Vec<u8>, Error> {
+    if has_crlf_or_nul(target) {
+        return Err(Error::Url("request target contains CR/LF".to_string()));
+    }
+    for (k, v) in req.headers.iter() {
+        if k.len() == 0 || has_crlf_or_nul(k.as_str()) || has_crlf_or_nul(v.as_str()) {
+            return Err(Error::Handshake(
+                "invalid HTTP header name or value".to_string(),
+            ));
+        }
+    }
+    for p in req.protocols.iter() {
+        if p.len() == 0 || has_crlf_or_nul(p.as_str()) {
+            return Err(Error::Handshake(
+                "invalid WebSocket subprotocol".to_string(),
+            ));
+        }
+    }
+
+    let mut out = String::with_capacity(256);
+    out.push_str("GET ");
+    out.push_str(target);
+    out.push_str(" HTTP/1.1\r\n");
+
+    let has_custom_host = find_header(req.headers.as_slice(), "host").is_some();
+    if !has_custom_host {
+        out.push_str("Host: ");
+        out.push_str(default_host);
+        out.push_str("\r\n");
+    }
+    out.push_str("Upgrade: websocket\r\n");
+    out.push_str("Connection: Upgrade\r\n");
+    out.push_str("Sec-WebSocket-Key: ");
+    out.push_str(key);
+    out.push_str("\r\n");
+    out.push_str("Sec-WebSocket-Version: 13\r\n");
+
+    if req.protocols.len() > 0 {
+        out.push_str("Sec-WebSocket-Protocol: ");
+        let mut i = 0;
+        while i < req.protocols.len() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(req.protocols[i].as_str());
+            i += 1;
+        }
+        out.push_str("\r\n");
+    }
+
+    for (k, v) in req.headers.iter() {
+        if eq_ignore_ascii_case(k.as_str(), "upgrade")
+            || eq_ignore_ascii_case(k.as_str(), "connection")
+            || eq_ignore_ascii_case(k.as_str(), "sec-websocket-key")
+            || eq_ignore_ascii_case(k.as_str(), "sec-websocket-version")
+        {
+            continue;
+        }
+        out.push_str(k.as_str());
+        out.push_str(": ");
+        out.push_str(v.as_str());
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    Ok(out.into_bytes())
+}
+
+/// Validates and parses the server's HTTP response head during a client
+/// handshake.
+pub(crate) fn parse_server_response(
+    head: &[u8],
+    expected_accept: &str,
+    requested_protocols: &[String],
+) -> Result<HandshakeResponse, Error> {
+    let text = match std::str::from_utf8(head) {
+        Ok(s) => s,
+        Err(_) => {
+            return Err(Error::Handshake(
+                "HTTP handshake response is not valid UTF-8".to_string(),
+            ));
+        }
+    };
+    let lines: Vec<&str> = text.split("\r\n").collect();
+    if lines.len() == 0 {
+        return Err(Error::Handshake("empty HTTP response".to_string()));
+    }
+    let status_line = lines[0];
+    if !status_line.starts_with("HTTP/1.1 ") && !status_line.starts_with("HTTP/1.0 ") {
+        return Err(Error::Handshake(
+            format!(
+            "invalid HTTP status line: {}",
+            status_line
+        ),
+        ));
+    }
+    let rest = &status_line[9..];
+    if rest.len() < 3 {
+        return Err(Error::Handshake(
+            format!(
+            "invalid HTTP status code in: {}",
+            status_line
+        ),
+        ));
+    }
+    let status: u16 = match rest[..3].parse() {
+        Ok(code) => code,
+        Err(_) => {
+            return Err(Error::Handshake(
+                format!(
+                "invalid HTTP status code in: {}",
+                status_line
+            ),
+            ));
+        }
+    };
+    if status != 101 {
+        return Err(Error::Handshake(
+            format!(
+            "server rejected WebSocket upgrade with HTTP status {}",
+            status
+        ),
+        ));
+    }
+    let headers = match parse_headers(&lines[1..]) {
+        Ok(h) => h,
+        Err(msg) => return Err(Error::Handshake(msg)),
+    };
+
+    if !header_has_token(headers.as_slice(), "upgrade", "websocket") {
+        return Err(Error::Handshake(
+            "missing or invalid Upgrade: websocket header".to_string(),
+        ));
+    }
+    if !header_has_token(headers.as_slice(), "connection", "upgrade") {
+        return Err(Error::Handshake(
+            "missing or invalid Connection: Upgrade header".to_string(),
+        ));
+    }
+    let accept = match find_header(headers.as_slice(), "sec-websocket-accept") {
+        Some(v) => v,
+        None => {
+            return Err(Error::Handshake(
+                "missing Sec-WebSocket-Accept header".to_string(),
+            ));
+        }
+    };
+    if accept != expected_accept {
+        return Err(Error::Handshake(
+            "Sec-WebSocket-Accept header does not match expected key".to_string(),
+        ));
+    }
+
+    if let Some(proto) = find_header(headers.as_slice(), "sec-websocket-protocol") {
+        let mut matched = false;
+        for req_p in requested_protocols.iter() {
+            if req_p.as_str() == proto {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Err(Error::Handshake(
+                format!(
+                "server selected unrequested subprotocol '{}'",
+                proto
+            ),
+            ));
+        }
+    }
+
+    Ok(HandshakeResponse { status, headers })
+}
+
+/// Validates and parses the client's HTTP Upgrade request head on the server.
+///
+/// On error, returns `(http_status, extra_header_line, description)` so the
+/// server can send an appropriate HTTP error response.
+pub(crate) fn parse_client_request(
+    head: &[u8],
+) -> Result<(ServerRequest, String), (u16, &'static str, String)> {
+    let text = match std::str::from_utf8(head) {
+        Ok(s) => s,
+        Err(_) => {
+            return Err((
+                400,
+                "",
+                "HTTP handshake request is not valid UTF-8".to_string(),
+            ));
+        }
+    };
+    let lines: Vec<&str> = text.split("\r\n").collect();
+    if lines.len() == 0 {
+        return Err((400, "", "empty HTTP request".to_string()));
+    }
+    let req_line = lines[0];
+    let parts: Vec<&str> = req_line.split(' ').collect();
+    if parts.len() != 3 {
+        return Err((
+            400,
+            "",
+            format!("malformed HTTP request line: {}", req_line),
+        ));
+    }
+    if parts[0] != "GET" {
+        return Err((
+            405,
+            "",
+            format!("HTTP method '{}' not allowed; expected GET", parts[0]),
+        ));
+    }
+    if parts[2] != "HTTP/1.1" {
+        return Err((
+            400,
+            "",
+            format!("unsupported HTTP version '{}'; expected HTTP/1.1", parts[2]),
+        ));
+    }
+    let path = parts[1].to_string();
+    let headers = match parse_headers(&lines[1..]) {
+        Ok(h) => h,
+        Err(msg) => return Err((400, "", msg)),
+    };
+
+    if find_header(headers.as_slice(), "host").is_none() {
+        return Err((400, "", "missing Host header".to_string()));
+    }
+    if !header_has_token(headers.as_slice(), "upgrade", "websocket") {
+        return Err((
+            400,
+            "",
+            "missing or invalid Upgrade: websocket header".to_string(),
+        ));
+    }
+    if !header_has_token(headers.as_slice(), "connection", "upgrade") {
+        return Err((
+            400,
+            "",
+            "missing or invalid Connection: Upgrade header".to_string(),
+        ));
+    }
+    match find_header(headers.as_slice(), "sec-websocket-version") {
+        Some(v) if v == "13" => {}
+        Some(v) => {
+            return Err((
+                426,
+                "Sec-WebSocket-Version: 13\r\n",
+                format!("unsupported Sec-WebSocket-Version '{}'", v),
+            ));
+        }
+        None => {
+            return Err((
+                426,
+                "Sec-WebSocket-Version: 13\r\n",
+                "missing Sec-WebSocket-Version header".to_string(),
+            ));
+        }
+    }
+    let ws_key = match find_header(headers.as_slice(), "sec-websocket-key") {
+        Some(k) => k.to_string(),
+        None => {
+            return Err((400, "", "missing Sec-WebSocket-Key header".to_string()));
+        }
+    };
+    let decoded = match BASE64_STANDARD.decode(ws_key.as_str()) {
+        Ok(d) => d,
+        Err(_) => {
+            return Err((400, "", "invalid base64 in Sec-WebSocket-Key".to_string()));
+        }
+    };
+    if decoded.len() != 16 {
+        return Err((
+            400,
+            "",
+            format!(
+                "Sec-WebSocket-Key must decode to 16 bytes, got {}",
+                decoded.len()
+            ),
+        ));
+    }
+
+    Ok((ServerRequest { path, headers }, ws_key))
+}
+
+/// Builds a `101 Switching Protocols` HTTP response for an accepted server
+/// handshake.
+pub(crate) fn build_server_accept_response(
+    accept_key: &str,
+    extra_headers: &[(String, String)],
+) -> Result<Vec<u8>, Error> {
+    for (k, v) in extra_headers.iter() {
+        if k.len() == 0 || has_crlf_or_nul(k.as_str()) || has_crlf_or_nul(v.as_str()) {
+            return Err(Error::Handshake(
+                "invalid extra response header name or value".to_string(),
+            ));
+        }
+    }
+    let mut out = String::with_capacity(192);
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\n");
+    out.push_str("Upgrade: websocket\r\n");
+    out.push_str("Connection: Upgrade\r\n");
+    out.push_str("Sec-WebSocket-Accept: ");
+    out.push_str(accept_key);
+    out.push_str("\r\n");
+    for (k, v) in extra_headers.iter() {
+        out.push_str(k.as_str());
+        out.push_str(": ");
+        out.push_str(v.as_str());
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    Ok(out.into_bytes())
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        426 => "Upgrade Required",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+/// Builds an HTTP error response when the server rejects a handshake.
+pub(crate) fn build_http_error_response(status: u16, extra_header: &str, body: &str) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        status,
+        reason_phrase(status),
+        body.len()
+    );
+    if extra_header.len() > 0 {
+        out.push_str(extra_header);
+    }
+    out.push_str("\r\n");
+    out.push_str(body);
+    out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_accept_key, parse_client_request, parse_server_response};
+
+    #[test]
+    fn rfc6455_accept_key_vector() {
+        assert_eq!(
+            compute_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn parse_valid_client_request_with_multi_connection_tokens() {
+        let raw = b"GET /chat?room=42 HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: chat, superchat\r\nSec-WebSocket-Version: 13";
+        let (req, key) = parse_client_request(raw).unwrap();
+        assert_eq!(req.path, "/chat?room=42");
+        assert_eq!(key, "dGhlIHNhbXBsZSBub25jZQ==");
+        assert_eq!(req.protocols(), vec!["chat", "superchat"]);
+    }
+
+    #[test]
+    fn parse_valid_and_invalid_server_response() {
+        let accept = compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+        let ok_raw = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: chat",
+            accept
+        );
+        let resp = parse_server_response(ok_raw.as_bytes(), accept.as_str(), &["chat".to_string()])
+            .unwrap();
+        assert_eq!(resp.status, 101);
+        assert_eq!(resp.protocol(), Some("chat"));
+
+        // Wrong accept key must be rejected.
+        let bad_raw = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong";
+        assert!(parse_server_response(bad_raw, accept.as_str(), &[]).is_err());
+
+        // Non-101 status must be rejected.
+        let status_raw = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0";
+        assert!(parse_server_response(status_raw, accept.as_str(), &[]).is_err());
+    }
+}

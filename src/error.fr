@@ -1,0 +1,57 @@
+//! Error types for WebSocket connections and handshakes.
+
+use std::{
+    fmt::{self, Debug, Display, Formatter},
+    io,
+};
+
+/// Errors that can occur during a WebSocket handshake or connection.
+#[derive(Debug)]
+pub enum Error {
+    /// An underlying transport I/O error.
+    Io(io::Error),
+    /// A WebSocket framing or protocol violation (RFC 6455).
+    Protocol(String),
+    /// An HTTP upgrade handshake failure or rejection.
+    Handshake(String),
+    /// An invalid or unsupported WebSocket URL.
+    Url(String),
+    /// A TLS configuration or handshake error.
+    Tls(String),
+    /// Invalid UTF-8 in a text message or close frame reason.
+    Utf8,
+    /// A frame or message exceeded the configured size limit.
+    Capacity(String),
+    /// Attempted to send after the connection was already closed.
+    AlreadyClosed,
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            Error::Io(e) => f.write_fmt(format_args!("I/O error: {}", e)),
+            Error::Protocol(msg) => f.write_fmt(format_args!("protocol error: {}", msg)),
+            Error::Handshake(msg) => f.write_fmt(format_args!("handshake error: {}", msg)),
+            Error::Url(msg) => f.write_fmt(format_args!("URL error: {}", msg)),
+            Error::Tls(msg) => f.write_fmt(format_args!("TLS error: {}", msg)),
+            Error::Utf8 => f.write_str("invalid UTF-8 sequence"),
+            Error::Capacity(msg) => f.write_fmt(format_args!("capacity limit exceeded: {}", msg)),
+            Error::AlreadyClosed => f.write_str("connection already closed"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Error {
+        Error::Io(e)
+    }
+}

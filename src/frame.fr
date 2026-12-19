@@ -1,0 +1,379 @@
+//! WebSocket message types, close codes, and RFC 6455 wire framing.
+
+use std::string::String;
+
+use crate::error::Error;
+
+/// Standard RFC 6455 WebSocket close status codes.
+pub mod close_code {
+    /// Normal closure; the connection successfully completed whatever purpose
+    /// for which it was created.
+    pub const NORMAL: u16 = 1000;
+    /// Endpoint is going away (such as a server shutting down or a client
+    /// navigating away).
+    pub const GOING_AWAY: u16 = 1001;
+    /// Endpoint is terminating the connection due to a protocol error.
+    pub const PROTOCOL: u16 = 1002;
+    /// Endpoint received a type of data it cannot accept.
+    pub const UNSUPPORTED: u16 = 1003;
+    /// Reserved value indicating the connection was closed abnormally without
+    /// a close frame (must not be sent on the wire).
+    pub const ABNORMAL: u16 = 1006;
+    /// Endpoint received message data inconsistent with the message type
+    /// (for example, non-UTF-8 data within a text message).
+    pub const INVALID_PAYLOAD: u16 = 1007;
+    /// Endpoint received a message that violates its policy.
+    pub const POLICY: u16 = 1008;
+    /// Endpoint received a message that is too big for it to process.
+    pub const TOO_BIG: u16 = 1009;
+    /// Server encountered an unexpected condition that prevented it from
+    /// fulfilling the request.
+    pub const INTERNAL_ERROR: u16 = 1011;
+}
+
+/// Returns `true` if `code` is permitted on the wire in a Close frame per
+/// RFC 6455 section 7.4.
+pub(crate) fn is_valid_wire_code(code: u16) -> bool {
+    match code {
+        1000..=1003 => true,
+        1007..=1014 => true,
+        3000..=4999 => true,
+        _ => false,
+    }
+}
+
+/// The status code and UTF-8 reason payload of a WebSocket Close frame.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CloseFrame {
+    /// RFC 6455 close status code (see [`close_code`]).
+    pub code: u16,
+    /// Optional human-readable UTF-8 explanation (at most 123 bytes).
+    pub reason: String,
+}
+
+impl CloseFrame {
+    /// Creates a new close frame with the given status code and reason.
+    pub fn new(code: u16, reason: &str) -> CloseFrame {
+        CloseFrame {
+            code,
+            reason: reason.to_string(),
+        }
+    }
+}
+
+/// A WebSocket message exchanged over a connection.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Message {
+    /// A UTF-8 text message (opcode `0x1`).
+    Text(String),
+    /// An arbitrary binary message (opcode `0x2`).
+    Binary(Vec<u8>),
+    /// A Ping control message (opcode `0x9`, payload at most 125 bytes).
+    Ping(Vec<u8>),
+    /// A Pong control message (opcode `0xA`, payload at most 125 bytes).
+    Pong(Vec<u8>),
+    /// A Close control message (opcode `0x8`), optionally carrying a status
+    /// code and reason.
+    Close(Option<CloseFrame>),
+}
+
+impl Message {
+    /// Returns `true` if this is a [`Message::Text`] variant.
+    pub fn is_text(&self) -> bool {
+        match self {
+            Message::Text(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this is a [`Message::Binary`] variant.
+    pub fn is_binary(&self) -> bool {
+        match self {
+            Message::Binary(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this is a [`Message::Ping`] variant.
+    pub fn is_ping(&self) -> bool {
+        match self {
+            Message::Ping(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this is a [`Message::Pong`] variant.
+    pub fn is_pong(&self) -> bool {
+        match self {
+            Message::Pong(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this is a [`Message::Close`] variant.
+    pub fn is_close(&self) -> bool {
+        match self {
+            Message::Close(_) => true,
+            _ => false,
+        }
+    }
+}
+
+pub(crate) const OP_CONT: u8 = 0x0;
+pub(crate) const OP_TEXT: u8 = 0x1;
+pub(crate) const OP_BINARY: u8 = 0x2;
+pub(crate) const OP_CLOSE: u8 = 0x8;
+pub(crate) const OP_PING: u8 = 0x9;
+pub(crate) const OP_PONG: u8 = 0xA;
+
+pub(crate) const MAX_CONTROL_PAYLOAD: usize = 125;
+
+/// Returns `true` if `opcode` is a valid RFC 6455 opcode.
+pub(crate) fn is_valid_opcode(opcode: u8) -> bool {
+    match opcode {
+        OP_CONT | OP_TEXT | OP_BINARY | OP_CLOSE | OP_PING | OP_PONG => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if `opcode` is a control frame opcode (`0x8..=0xF`).
+pub(crate) fn is_control_opcode(opcode: u8) -> bool {
+    (opcode & 0x08) != 0
+}
+
+/// Applies the RFC 6455 4-byte XOR masking key to `buf` in place.
+///
+/// Masking and unmasking are identical operations. Processes 8 bytes per
+/// iteration using 64-bit word XOR, then 4-byte and trailing single-byte
+/// steps.
+pub(crate) fn apply_mask(buf: &mut [u8], mask: [u8; 4]) {
+    let len = buf.len();
+    if len == 0 {
+        return;
+    }
+    let mask32 = u32::from_ne_bytes(mask);
+    let mask64 = u64::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ]);
+    let mut i = 0;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes([
+            buf[i],
+            buf[i + 1],
+            buf[i + 2],
+            buf[i + 3],
+            buf[i + 4],
+            buf[i + 5],
+            buf[i + 6],
+            buf[i + 7],
+        ]) ^ mask64;
+        let out = word.to_ne_bytes();
+        buf[i..i + 8].copy_from_slice(&out);
+        i += 8;
+    }
+    if i + 4 <= len {
+        let word = u32::from_ne_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) ^ mask32;
+        let out = word.to_ne_bytes();
+        buf[i..i + 4].copy_from_slice(&out);
+        i += 4;
+    }
+    while i < len {
+        buf[i] ^= mask[i & 3];
+        i += 1;
+    }
+}
+
+/// Encodes a single RFC 6455 WebSocket frame into `out` (appending to it).
+///
+/// Uses minimal payload length encoding: 7-bit for `<= 125`, 16-bit for
+/// `126..=65535`, and 64-bit for `>= 65536`. If `mask` is `Some(key)`, sets
+/// the MASK bit, writes the 4-byte masking key, and masks the payload bytes.
+pub(crate) fn encode_frame_into(
+    out: &mut Vec<u8>,
+    opcode: u8,
+    fin: bool,
+    mask: Option<[u8; 4]>,
+    payload: &[u8],
+) {
+    let b0 = (if fin { 0x80u8 } else { 0x00u8 }) | (opcode & 0x0F);
+    out.push(b0);
+
+    let mask_bit = if mask.is_some() { 0x80u8 } else { 0x00u8 };
+    let len = payload.len();
+    if len <= 125 {
+        out.push(mask_bit | (len as u8));
+    } else if len <= 65535 {
+        out.push(mask_bit | 126u8);
+        let be = (len as u16).to_be_bytes();
+        out.extend_from_slice(&be);
+    } else {
+        out.push(mask_bit | 127u8);
+        let be = (len as u64).to_be_bytes();
+        out.extend_from_slice(&be);
+    }
+
+    if let Some(key) = mask {
+        out.extend_from_slice(&key);
+        let start = out.len();
+        out.extend_from_slice(payload);
+        apply_mask(&mut out.as_mut_slice()[start..], key);
+    } else {
+        out.extend_from_slice(payload);
+    }
+}
+
+/// Parses a Close frame's payload into an optional [`CloseFrame`].
+///
+/// Validates length (`0` or `>= 2`), wire-valid status code, and UTF-8 reason.
+pub(crate) fn parse_close_payload(payload: &[u8]) -> Result<Option<CloseFrame>, Error> {
+    if payload.len() == 0 {
+        return Ok(None);
+    }
+    if payload.len() == 1 {
+        return Err(Error::Protocol(
+            "close frame payload of 1 byte is invalid".to_string(),
+        ));
+    }
+    let code = u16::from_be_bytes([payload[0], payload[1]]);
+    if !is_valid_wire_code(code) {
+        return Err(Error::Protocol(
+            format!("invalid close status code {}", code),
+        ));
+    }
+    let reason = match std::str::from_utf8(&payload[2..]) {
+        Ok(s) => s.to_string(),
+        Err(_) => return Err(Error::Utf8),
+    };
+    Ok(Some(CloseFrame { code, reason }))
+}
+
+/// Encodes an optional [`CloseFrame`] into a Close frame payload.
+pub(crate) fn encode_close_payload(frame: Option<&CloseFrame>) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    if let Some(cf) = frame {
+        if !is_valid_wire_code(cf.code) {
+            return Err(Error::Protocol(
+                format!(
+                "close status code {} cannot be sent on the wire",
+                cf.code
+            ),
+            ));
+        }
+        let reason_bytes = cf.reason.as_bytes();
+        if 2 + reason_bytes.len() > MAX_CONTROL_PAYLOAD {
+            return Err(Error::Protocol(
+                "close frame payload exceeds 125 bytes".to_string(),
+            ));
+        }
+        let be = cf.code.to_be_bytes();
+        out.extend_from_slice(&be);
+        out.extend_from_slice(reason_bytes);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CloseFrame, OP_BINARY, OP_TEXT, apply_mask, close_code, encode_close_payload,
+        encode_frame_into, parse_close_payload,
+    };
+    use crate::error::Error;
+
+    #[test]
+    fn mask_roundtrip_various_lengths() {
+        let key = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8];
+        let lengths = [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 15, 16, 17, 125, 1024,
+        ];
+        for n in lengths.iter() {
+            let mut orig = Vec::new();
+            let mut i = 0;
+            while i < *n {
+                orig.push(((i * 31 + 7) & 0xFF) as u8);
+                i += 1;
+            }
+            let mut masked = orig.clone();
+            apply_mask(masked.as_mut_slice(), key);
+            // Verify byte-by-byte against the RFC 6455 definition.
+            let mut j = 0;
+            while j < *n {
+                assert_eq!(masked[j], orig[j] ^ key[j % 4]);
+                j += 1;
+            }
+            // Applying the same mask again restores original data.
+            apply_mask(masked.as_mut_slice(), key);
+            assert_eq!(masked, orig);
+        }
+    }
+
+    #[test]
+    fn rfc6455_example_masked_text_frame() {
+        // RFC 6455 Section 5.7: masked single-frame "Hello"
+        let key = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8];
+        let mut wire = Vec::new();
+        encode_frame_into(&mut wire, OP_TEXT, true, Some(key), b"Hello");
+        let expected: [u8; 11] = [
+            0x81, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58,
+        ];
+        assert_eq!(wire.as_slice(), &expected);
+    }
+
+    #[test]
+    fn encode_frame_length_tiers() {
+        // 7-bit length (<= 125)
+        let mut out7 = Vec::new();
+        let p7 = vec![0xAAu8; 125];
+        encode_frame_into(&mut out7, OP_BINARY, true, None, p7.as_slice());
+        assert_eq!(out7[0], 0x82);
+        assert_eq!(out7[1], 125);
+        assert_eq!(out7.len(), 2 + 125);
+
+        // 16-bit length (126..=65535)
+        let mut out16 = Vec::new();
+        let p16 = vec![0xBBu8; 126];
+        encode_frame_into(&mut out16, OP_BINARY, true, None, p16.as_slice());
+        assert_eq!(out16[0], 0x82);
+        assert_eq!(out16[1], 126);
+        assert_eq!(u16::from_be_bytes([out16[2], out16[3]]), 126);
+        assert_eq!(out16.len(), 4 + 126);
+
+        // 64-bit length (> 65535)
+        let mut out64 = Vec::new();
+        let p64 = vec![0xCCu8; 70000];
+        encode_frame_into(&mut out64, OP_BINARY, true, None, p64.as_slice());
+        assert_eq!(out64[0], 0x82);
+        assert_eq!(out64[1], 127);
+        let len64 = u64::from_be_bytes([
+            out64[2], out64[3], out64[4], out64[5], out64[6], out64[7], out64[8], out64[9],
+        ]);
+        assert_eq!(len64, 70000);
+        assert_eq!(out64.len(), 10 + 70000);
+    }
+
+    #[test]
+    fn close_payload_validation() {
+        assert_eq!(parse_close_payload(&[]).unwrap(), None);
+        assert!(match parse_close_payload(&[0x03]) {
+            Err(Error::Protocol(_)) => true,
+            _ => false,
+        });
+        let cf = CloseFrame::new(close_code::NORMAL, "goodbye");
+        let encoded = encode_close_payload(Some(&cf)).unwrap();
+        assert_eq!(parse_close_payload(encoded.as_slice()).unwrap(), Some(cf));
+
+        // 1006 (ABNORMAL) must not appear on the wire.
+        let bad_code = [0x03u8, 0xEEu8]; // 1006
+        assert!(match parse_close_payload(&bad_code) {
+            Err(Error::Protocol(_)) => true,
+            _ => false,
+        });
+
+        // Invalid UTF-8 reason must fail with Error::Utf8.
+        let bad_utf8 = [0x03u8, 0xE8u8, 0xFFu8, 0xFEu8];
+        assert!(match parse_close_payload(&bad_utf8) {
+            Err(Error::Utf8) => true,
+            _ => false,
+        });
+    }
+}

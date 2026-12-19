@@ -226,7 +226,7 @@ pub(crate) fn encode_frame_into(
 ///
 /// Validates length (`0` or `>= 2`), wire-valid status code, and UTF-8 reason.
 pub(crate) fn parse_close_payload(payload: &[u8]) -> Result<Option<CloseFrame>, Error> {
-    if payload.len() == 0 {
+    if payload.is_empty() {
         return Ok(None);
     }
     if payload.len() == 1 {

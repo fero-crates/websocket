@@ -121,6 +121,7 @@ impl Default for Config {
 /// Transport stream returned by [`connect`] and [`connect_with_config`]:
 /// either a plain TCP socket (`ws://`) or a TLS-encrypted TCP socket
 /// (`wss://`).
+#[allow(large_enum_variant)]
 pub enum Stream {
     /// Unencrypted TCP connection (`ws://`).
     Plain(TcpStream),
@@ -697,7 +698,7 @@ fn parse_ws_url(raw: &str) -> Result<(Url, bool, u16, String, String), Error> {
         }
     };
     let host_str = match url.host_str() {
-        Some(h) if h.len() > 0 => h,
+        Some(h) if !h.is_empty() => h,
         _ => return Err(Error::Url("WebSocket URL is missing a host".to_string())),
     };
     let port = match url.port_or_known_default() {
@@ -709,7 +710,7 @@ fn parse_ws_url(raw: &str) -> Result<(Url, bool, u16, String, String), Error> {
         None => host_str.to_string(),
     };
     let mut target = url.path().to_string();
-    if target.len() == 0 {
+    if target.is_empty() {
         target.push('/');
     }
     if let Some(q) = url.query() {

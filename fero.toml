@@ -1,6 +1,6 @@
 [package]
 name = "websocket"
-version = "0.1.0"
+version = "0.1.1"
 description = "Async RFC 6455 WebSocket client and server over TCP and TLS"
 license = "MIT"
 repository = "https://github.com/fero-crates/websocket"

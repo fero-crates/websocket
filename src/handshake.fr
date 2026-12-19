@@ -112,7 +112,7 @@ impl ServerRequest {
             if eq_ignore_ascii_case(k.as_str(), "sec-websocket-protocol") {
                 for part in v.as_str().split(',') {
                     let trimmed = trim_ows(part);
-                    if trimmed.len() > 0 {
+                    if !trimmed.is_empty() {
                         out.push(trimmed);
                     }
                 }
@@ -244,7 +244,7 @@ fn parse_headers(lines: &[&str]) -> Result<Vec<(String, String)>, String> {
     let mut headers = Vec::new();
     for line in lines.iter() {
         let line_str = *line;
-        if line_str.len() == 0 {
+        if line_str.is_empty() {
             continue;
         }
         let colon = match line_str.find(':') {
@@ -252,7 +252,7 @@ fn parse_headers(lines: &[&str]) -> Result<Vec<(String, String)>, String> {
             None => return Err("malformed HTTP header line (missing ':')".to_string()),
         };
         let name = trim_ows(&line_str[..colon]);
-        if name.len() == 0 {
+        if name.is_empty() {
             return Err("empty HTTP header name".to_string());
         }
         let value = trim_ows(&line_str[colon + 1..]);
@@ -272,14 +272,14 @@ pub(crate) fn build_client_request(
         return Err(Error::Url("request target contains CR/LF".to_string()));
     }
     for (k, v) in req.headers.iter() {
-        if k.len() == 0 || has_crlf_or_nul(k.as_str()) || has_crlf_or_nul(v.as_str()) {
+        if k.is_empty() || has_crlf_or_nul(k.as_str()) || has_crlf_or_nul(v.as_str()) {
             return Err(Error::Handshake(
                 "invalid HTTP header name or value".to_string(),
             ));
         }
     }
     for p in req.protocols.iter() {
-        if p.len() == 0 || has_crlf_or_nul(p.as_str()) {
+        if p.is_empty() || has_crlf_or_nul(p.as_str()) {
             return Err(Error::Handshake(
                 "invalid WebSocket subprotocol".to_string(),
             ));
@@ -304,7 +304,7 @@ pub(crate) fn build_client_request(
     out.push_str("\r\n");
     out.push_str("Sec-WebSocket-Version: 13\r\n");
 
-    if req.protocols.len() > 0 {
+    if !req.protocols.is_empty() {
         out.push_str("Sec-WebSocket-Protocol: ");
         let mut i = 0;
         while i < req.protocols.len() {
@@ -350,7 +350,7 @@ pub(crate) fn parse_server_response(
         }
     };
     let lines: Vec<&str> = text.split("\r\n").collect();
-    if lines.len() == 0 {
+    if lines.is_empty() {
         return Err(Error::Handshake("empty HTTP response".to_string()));
     }
     let status_line = lines[0];
@@ -458,7 +458,7 @@ pub(crate) fn parse_client_request(
         }
     };
     let lines: Vec<&str> = text.split("\r\n").collect();
-    if lines.len() == 0 {
+    if lines.is_empty() {
         return Err((400, "", "empty HTTP request".to_string()));
     }
     let req_line = lines[0];
@@ -557,7 +557,7 @@ pub(crate) fn build_server_accept_response(
     extra_headers: &[(String, String)],
 ) -> Result<Vec<u8>, Error> {
     for (k, v) in extra_headers.iter() {
-        if k.len() == 0 || has_crlf_or_nul(k.as_str()) || has_crlf_or_nul(v.as_str()) {
+        if k.is_empty() || has_crlf_or_nul(k.as_str()) || has_crlf_or_nul(v.as_str()) {
             return Err(Error::Handshake(
                 "invalid extra response header name or value".to_string(),
             ));
@@ -602,7 +602,7 @@ pub(crate) fn build_http_error_response(status: u16, extra_header: &str, body: &
         reason_phrase(status),
         body.len()
     );
-    if extra_header.len() > 0 {
+    if !extra_header.is_empty() {
         out.push_str(extra_header);
     }
     out.push_str("\r\n");

@@ -74,7 +74,7 @@ use url::{Host, Url};
 pub use crate::{
     error::Error,
     frame::{CloseFrame, Message, close_code},
-    handshake::{ClientRequest, HandshakeResponse, ServerRequest, compute_accept_key},
+    handshake::{ClientRequest, HandshakeResponse, ServerRequest},
 };
 use crate::{
     frame::{
@@ -84,7 +84,7 @@ use crate::{
     },
     handshake::{
         build_client_request, build_http_error_response, build_server_accept_response,
-        parse_client_request, parse_server_response, read_http_head,
+        compute_accept_key, parse_client_request, parse_server_response, read_http_head,
     },
 };
 

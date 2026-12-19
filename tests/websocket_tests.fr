@@ -6,10 +6,11 @@ use std::{
     task::{self, Context, Poll, block_on},
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use crypto::{Digest, sha1::Sha1};
 use websocket::{
     ClientRequest, CloseFrame, Config, Error, Message, Role, ServerRequest, WebSocket, accept,
-    accept_hdr, accept_with_config, client_async, close_code, compute_accept_key, connect,
-    connect_with_config,
+    accept_hdr, accept_with_config, client_async, close_code, connect, connect_with_config,
 };
 
 /// In-memory duplex-like mock stream: reads from `input`, appends writes to
@@ -110,12 +111,12 @@ fn raw_frame(b0: u8, mask: Option<[u8; 4]>, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-#[test]
-fn accept_key_rfc6455_vector() {
-    assert_eq!(
-        compute_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
-        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-    );
+fn test_accept_key(key: &str) -> String {
+    let mut h = Sha1::new();
+    h.update(key.as_bytes());
+    h.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let digest = h.finalize();
+    BASE64_STANDARD.encode(digest.as_slice())
 }
 
 #[test]
@@ -536,7 +537,7 @@ fn loopback_server_sends_trailing_frame_with_101() {
                     ws_key = line[18..].trim().to_string();
                 }
             }
-            let accept_val = compute_accept_key(ws_key.as_str());
+            let accept_val = test_accept_key(ws_key.as_str());
             let mut out = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
                 accept_val

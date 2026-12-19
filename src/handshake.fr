@@ -14,18 +14,7 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 ///
 /// Concatenates `key` with the RFC 6455 GUID, computes the SHA-1 digest, and
 /// returns the standard base64 encoding.
-///
-/// # Examples
-///
-/// ```
-/// use websocket::compute_accept_key;
-///
-/// assert_eq!(
-///     compute_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
-///     "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-/// );
-/// ```
-pub fn compute_accept_key(key: &str) -> String {
+pub(crate) fn compute_accept_key(key: &str) -> String {
     let mut h = Sha1::new();
     h.update(key.as_bytes());
     h.update(WS_GUID.as_bytes());

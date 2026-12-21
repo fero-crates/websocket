@@ -1,19 +1,19 @@
+#![deny(missing_docs)]
+
 //! Async RFC 6455 WebSocket client and server over TCP and TLS.
 //!
 //! This crate provides:
 //!
-//! - [`connect`] and [`connect_with_config`] to establish client connections
-//!   over `ws://` (plain TCP) and `wss://` (TLS over TCP), returning a
-//!   [`WebSocket<Stream>`] and [`HandshakeResponse`].
-//! - [`client_async`] to perform a client handshake over any `AsyncRead +
-//!   AsyncWrite + Unpin` stream.
-//! - [`accept`], [`accept_with_config`], and [`accept_hdr`] to accept server
-//!   connections over any async stream, with optional request header
-//!   inspection, subprotocol selection, or handshake rejection.
-//! - [`WebSocket`] for reading and sending [`Message`] values with automatic
-//!   fragment reassembly, interleaved control frame handling, UTF-8 validation,
-//!   configurable size limits ([`Config`]), automatic Pong responses, and Clean
-//!   Close handshakes.
+//! - [`connect`] and [`connect_with_config`] to establish client connections over `ws://` (plain
+//!   TCP) and `wss://` (TLS over TCP), returning a [`WebSocket<Stream>`] and [`HandshakeResponse`].
+//! - [`client_async`] to perform a client handshake over any `AsyncRead + AsyncWrite + Unpin`
+//!   stream.
+//! - [`accept`], [`accept_with_config`], and [`accept_hdr`] to accept server connections over any
+//!   async stream, with optional request header inspection, subprotocol selection, or handshake
+//!   rejection.
+//! - [`WebSocket`] for reading and sending [`Message`] values with automatic fragment reassembly,
+//!   interleaved control frame handling, UTF-8 validation, configurable size limits ([`Config`]),
+//!   automatic Pong responses, and Clean Close handshakes.
 //!
 //! # Examples
 //!
@@ -366,13 +366,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// Reads the next complete [`Message`] from the connection.
     ///
     /// - Reassembles fragmented Text and Binary messages automatically.
-    /// - Handles interleaved control frames (`Ping`, `Pong`, `Close`) inside
-    ///   fragmented messages per RFC 6455 section 5.4.
-    /// - Automatically replies with a `Pong` when receiving a `Ping` if
-    ///   [`Config::auto_pong`] is enabled.
-    /// - Automatically echoes a `Close` frame when receiving an unsolicited
-    ///   `Close` frame, returns `Ok(Some(Message::Close(...)))`, and returns
-    ///   `Ok(None)` on subsequent calls or clean EOF.
+    /// - Handles interleaved control frames (`Ping`, `Pong`, `Close`) inside fragmented messages
+    ///   per RFC 6455 section 5.4.
+    /// - Automatically replies with a `Pong` when receiving a `Ping` if [`Config::auto_pong`] is
+    ///   enabled.
+    /// - Automatically echoes a `Close` frame when receiving an unsolicited `Close` frame, returns
+    ///   `Ok(Some(Message::Close(...)))`, and returns `Ok(None)` on subsequent calls or clean EOF.
     pub async fn read(&mut self) -> Result<Option<Message>, Error> {
         if self.close_received {
             return Ok(None);
@@ -850,11 +849,10 @@ pub async fn accept_with_config<S: AsyncRead + AsyncWrite + Unpin>(
 ///
 /// `on_request` returns either:
 ///
-/// - `Ok(extra_headers)` to accept the connection and append `extra_headers`
-///   (such as `("Sec-WebSocket-Protocol", "chat")`) to the `101 Switching
-///   Protocols` response, or
-/// - `Err((status, body))` to reject the handshake with an HTTP error response
-///   and return [`Error::Handshake`].
+/// - `Ok(extra_headers)` to accept the connection and append `extra_headers` (such as
+///   `("Sec-WebSocket-Protocol", "chat")`) to the `101 Switching Protocols` response, or
+/// - `Err((status, body))` to reject the handshake with an HTTP error response and return
+///   [`Error::Handshake`].
 pub async fn accept_hdr<S: AsyncRead + AsyncWrite + Unpin, F>(
     mut stream: S,
     config: Config,

@@ -4,13 +4,14 @@
 //!
 //! This crate provides:
 //!
-//! - [`connect`] and [`connect_with_config`] to establish client connections over `ws://` (plain
-//!   TCP) and `wss://` (TLS over TCP), returning a [`WebSocket<Stream>`] and [`HandshakeResponse`].
-//! - [`client_async`] to perform a client handshake over any `AsyncRead + AsyncWrite + Unpin`
-//!   stream.
-//! - [`accept`], [`accept_with_config`], and [`accept_hdr`] to accept server connections over any
-//!   async stream, with optional request header inspection, subprotocol selection, or handshake
-//!   rejection.
+//! - [`connect`] and [`WebSocket::connect_with_config`] to establish client connections over
+//!   `ws://` (plain TCP) and `wss://` (TLS over TCP), returning a [`WebSocket<Stream>`] and
+//!   [`HandshakeResponse`].
+//! - [`WebSocket::client_async`] to perform a client handshake over any `AsyncRead + AsyncWrite +
+//!   Unpin` stream.
+//! - [`accept`], [`WebSocket::accept_with_config`], and [`WebSocket::accept_hdr`] to accept server
+//!   connections over any async stream, with optional request header inspection, subprotocol
+//!   selection, or handshake rejection.
 //! - [`WebSocket`] for reading and sending [`Message`] values with automatic fragment reassembly,
 //!   interleaved control frame handling, UTF-8 validation, configurable size limits ([`Config`]),
 //!   automatic Pong responses, and Clean Close handshakes.
@@ -90,7 +91,7 @@ use crate::{
 
 /// Configuration for a [`WebSocket`] connection.
 ///
-/// The [`Default`] configuration sets:
+/// The `Default` configuration sets:
 ///
 /// - `max_message_size`: `Some(64 * 1024 * 1024)` (64 MiB)
 /// - `max_frame_size`: `Some(16 * 1024 * 1024)` (16 MiB)
@@ -118,15 +119,14 @@ impl Default for Config {
     }
 }
 
-/// Transport stream returned by [`connect`] and [`connect_with_config`]:
+/// Transport stream returned by [`connect`] and [`WebSocket::connect_with_config`]:
 /// either a plain TCP socket (`ws://`) or a TLS-encrypted TCP socket
 /// (`wss://`).
-#[allow(large_enum_variant)]
 pub enum Stream {
     /// Unencrypted TCP connection (`ws://`).
     Plain(TcpStream),
     /// TLS-encrypted TCP connection (`wss://`).
-    Tls(TlsStream<TcpStream>),
+    Tls(Box<TlsStream<TcpStream>>),
 }
 
 impl Unpin for Stream {}
@@ -157,7 +157,7 @@ impl AsyncRead for Stream {
     ) -> Poll<io::Result<()>> {
         match Pin::get_mut(self) {
             Stream::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Stream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            Stream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
         }
     }
 }
@@ -166,21 +166,21 @@ impl AsyncWrite for Stream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
         match Pin::get_mut(self) {
             Stream::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Stream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            Stream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         match Pin::get_mut(self) {
             Stream::Plain(s) => Pin::new(s).poll_flush(cx),
-            Stream::Tls(s) => Pin::new(s).poll_flush(cx),
+            Stream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         match Pin::get_mut(self) {
             Stream::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Stream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            Stream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
         }
     }
 }
@@ -212,8 +212,8 @@ pub struct WebSocket<S> {
 impl<S> WebSocket<S> {
     /// Creates a [`WebSocket`] directly from an already-upgraded stream.
     ///
-    /// Prefer [`connect`], [`client_async`], [`accept`], or [`accept_hdr`] for
-    /// standard RFC 6455 handshakes.
+    /// Prefer [`connect`], [`WebSocket::client_async`], [`accept`], or
+    /// [`WebSocket::accept_hdr`] for standard RFC 6455 handshakes.
     pub fn from_raw_socket(stream: S, role: Role, config: Config) -> WebSocket<S> {
         WebSocket::from_parts(stream, role, config, Vec::new())
     }
@@ -718,178 +718,180 @@ fn parse_ws_url(raw: &str) -> Result<(Url, bool, u16, String, String), Error> {
 /// opening handshake, and returns the ready [`WebSocket<Stream>`] alongside the
 /// server's [`HandshakeResponse`].
 pub async fn connect(url: &str) -> Result<(WebSocket<Stream>, HandshakeResponse), Error> {
-    connect_with_config(ClientRequest::new(url), Config::default()).await
-}
-
-/// Connects to a WebSocket server with custom request headers, subprotocols,
-/// and [`Config`].
-pub async fn connect_with_config(
-    req: ClientRequest,
-    config: Config,
-) -> Result<(WebSocket<Stream>, HandshakeResponse), Error> {
-    let (url, use_tls, port, _host_header, _target) = parse_ws_url(req.url.as_str())?;
-
-    let addrs: Vec<SocketAddr> = match url.host() {
-        Some(Host::Domain(d)) => {
-            let iter = lookup_host((d, port)).await?;
-            iter.collect()
-        }
-        Some(Host::Ipv4(a)) => vec![SocketAddr::new(IpAddr::V4(a), port)],
-        Some(Host::Ipv6(a)) => vec![SocketAddr::new(IpAddr::V6(a), port)],
-        None => return Err(Error::Url("WebSocket URL is missing a host".to_string())),
-    };
-
-    let mut connected: Option<TcpStream> = None;
-    let mut last_err: Option<io::Error> = None;
-    for addr in addrs.iter() {
-        match TcpStream::connect(*addr).await {
-            Ok(s) => {
-                connected = Some(s);
-                break;
-            }
-            Err(e) => {
-                last_err = Some(e);
-            }
-        }
-    }
-    let tcp = match connected {
-        Some(s) => s,
-        None => match last_err {
-            Some(e) => return Err(Error::Io(e)),
-            None => {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "no socket addresses resolved for host",
-                )));
-            }
-        },
-    };
-    let _ = tcp.set_nodelay(true);
-
-    let stream = if use_tls {
-        let mut builder = TlsConnector::builder();
-        builder.request_alpns(&["http/1.1"]);
-        let connector = match builder.build() {
-            Ok(c) => c,
-            Err(e) => return Err(Error::Tls(e.to_string())),
-        };
-        let tls_domain = match url.host() {
-            Some(Host::Domain(d)) => d.to_string(),
-            Some(Host::Ipv4(a)) => a.to_string(),
-            Some(Host::Ipv6(a)) => a.to_string(),
-            None => String::new(),
-        };
-        let tls_stream = match connector.connect(tls_domain.as_str(), tcp).await {
-            Ok(s) => s,
-            Err(e) => return Err(Error::Tls(e.to_string())),
-        };
-        Stream::Tls(tls_stream)
-    } else {
-        Stream::Plain(tcp)
-    };
-
-    client_async(req, stream, config).await
-}
-
-/// Performs an RFC 6455 client opening handshake over an already-connected
-/// async stream `S`.
-pub async fn client_async<S: AsyncRead + AsyncWrite + Unpin>(
-    req: ClientRequest,
-    mut stream: S,
-    config: Config,
-) -> Result<(WebSocket<S>, HandshakeResponse), Error> {
-    let (_url, _use_tls, _port, host_header, target) = parse_ws_url(req.url.as_str())?;
-
-    let mut nonce = [0u8; 16];
-    OsRng.fill_bytes(&mut nonce);
-    let key = BASE64_STANDARD.encode(&nonce);
-    let expected_accept = compute_accept_key(key.as_str());
-
-    let raw_req = build_client_request(&req, target.as_str(), host_header.as_str(), key.as_str())?;
-    stream.write_all(raw_req.as_slice()).await?;
-    stream.flush().await?;
-
-    let (head, leftover) = read_http_head(&mut stream).await?;
-    let resp = parse_server_response(
-        head.as_slice(),
-        expected_accept.as_str(),
-        req.protocols.as_slice(),
-    )?;
-
-    Ok((
-        WebSocket::from_parts(stream, Role::Client, config, leftover),
-        resp,
-    ))
+    WebSocket::connect_with_config(ClientRequest::new(url), Config::default()).await
 }
 
 /// Accepts an incoming server-side WebSocket connection with default
 /// [`Config`].
 pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(stream: S) -> Result<WebSocket<S>, Error> {
-    accept_with_config(stream, Config::default()).await
+    WebSocket::accept_with_config(stream, Config::default()).await
 }
 
-/// Accepts an incoming server-side WebSocket connection with the given
-/// [`Config`].
-pub async fn accept_with_config<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
-    config: Config,
-) -> Result<WebSocket<S>, Error> {
-    accept_hdr(stream, config, |_req: &ServerRequest| Ok(Vec::new())).await
+impl WebSocket<Stream> {
+    /// Connects to a WebSocket server with custom request headers, subprotocols,
+    /// and [`Config`].
+    pub async fn connect_with_config(
+        req: ClientRequest,
+        config: Config,
+    ) -> Result<(WebSocket<Stream>, HandshakeResponse), Error> {
+        let (url, use_tls, port, _host_header, _target) = parse_ws_url(req.url.as_str())?;
+
+        let addrs: Vec<SocketAddr> = match url.host() {
+            Some(Host::Domain(d)) => {
+                let iter = lookup_host((d, port)).await?;
+                iter.collect()
+            }
+            Some(Host::Ipv4(a)) => vec![SocketAddr::new(IpAddr::V4(a), port)],
+            Some(Host::Ipv6(a)) => vec![SocketAddr::new(IpAddr::V6(a), port)],
+            None => return Err(Error::Url("WebSocket URL is missing a host".to_string())),
+        };
+
+        let mut connected: Option<TcpStream> = None;
+        let mut last_err: Option<io::Error> = None;
+        for addr in addrs.iter() {
+            match TcpStream::connect(*addr).await {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        let tcp = match connected {
+            Some(s) => s,
+            None => match last_err {
+                Some(e) => return Err(Error::Io(e)),
+                None => {
+                    return Err(Error::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "no socket addresses resolved for host",
+                    )));
+                }
+            },
+        };
+        let _ = tcp.set_nodelay(true);
+
+        let stream = if use_tls {
+            let mut builder = TlsConnector::builder();
+            builder.request_alpns(&["http/1.1"]);
+            let connector = match builder.build() {
+                Ok(c) => c,
+                Err(e) => return Err(Error::Tls(e.to_string())),
+            };
+            let tls_domain = match url.host() {
+                Some(Host::Domain(d)) => d.to_string(),
+                Some(Host::Ipv4(a)) => a.to_string(),
+                Some(Host::Ipv6(a)) => a.to_string(),
+                None => String::new(),
+            };
+            let tls_stream = match connector.connect(tls_domain.as_str(), tcp).await {
+                Ok(s) => s,
+                Err(e) => return Err(Error::Tls(e.to_string())),
+            };
+            Stream::Tls(Box::new(tls_stream))
+        } else {
+            Stream::Plain(tcp)
+        };
+
+        WebSocket::client_async(req, stream, config).await
+    }
 }
 
-/// Accepts an incoming server-side WebSocket connection while letting
-/// `on_request` inspect the client's HTTP Upgrade request.
-///
-/// `on_request` returns either:
-///
-/// - `Ok(extra_headers)` to accept the connection and append `extra_headers` (such as
-///   `("Sec-WebSocket-Protocol", "chat")`) to the `101 Switching Protocols` response, or
-/// - `Err((status, body))` to reject the handshake with an HTTP error response and return
-///   [`Error::Handshake`].
-pub async fn accept_hdr<S: AsyncRead + AsyncWrite + Unpin, F>(
-    mut stream: S,
-    config: Config,
-    on_request: F,
-) -> Result<WebSocket<S>, Error>
-where
-    F: FnOnce(&ServerRequest) -> Result<Vec<(String, String)>, (u16, String)>,
-{
-    let (head, leftover) = read_http_head(&mut stream).await?;
-    let (server_req, ws_key) = match parse_client_request(head.as_slice()) {
-        Ok(pair) => pair,
-        Err((status, extra_hdr, msg)) => {
-            let err_resp = build_http_error_response(status, extra_hdr, msg.as_str());
-            let _ = stream.write_all(err_resp.as_slice()).await;
-            let _ = stream.flush().await;
-            return Err(Error::Handshake(msg));
-        }
-    };
+impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
+    /// Performs an RFC 6455 client opening handshake over an already-connected
+    /// async stream `S`.
+    pub async fn client_async(
+        req: ClientRequest,
+        mut stream: S,
+        config: Config,
+    ) -> Result<(WebSocket<S>, HandshakeResponse), Error> {
+        let (_url, _use_tls, _port, host_header, target) = parse_ws_url(req.url.as_str())?;
 
-    let extra_headers = match on_request(&server_req) {
-        Ok(hdrs) => hdrs,
-        Err((status, body)) => {
-            let err_resp = build_http_error_response(status, "", body.as_str());
-            let _ = stream.write_all(err_resp.as_slice()).await;
-            let _ = stream.flush().await;
-            return Err(Error::Handshake(
-                format!(
-                "handshake rejected by server ({}): {}",
-                status, body
-            ),
-            ));
-        }
-    };
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let key = BASE64_STANDARD.encode(&nonce);
+        let expected_accept = compute_accept_key(key.as_str());
 
-    let accept_key = compute_accept_key(ws_key.as_str());
-    let response_bytes =
-        build_server_accept_response(accept_key.as_str(), extra_headers.as_slice())?;
-    stream.write_all(response_bytes.as_slice()).await?;
-    stream.flush().await?;
+        let raw_req =
+            build_client_request(&req, target.as_str(), host_header.as_str(), key.as_str())?;
+        stream.write_all(raw_req.as_slice()).await?;
+        stream.flush().await?;
 
-    Ok(WebSocket::from_parts(
-        stream,
-        Role::Server,
-        config,
-        leftover,
-    ))
+        let (head, leftover) = read_http_head(&mut stream).await?;
+        let resp = parse_server_response(
+            head.as_slice(),
+            expected_accept.as_str(),
+            req.protocols.as_slice(),
+        )?;
+
+        Ok((
+            WebSocket::from_parts(stream, Role::Client, config, leftover),
+            resp,
+        ))
+    }
+
+    /// Accepts an incoming server-side WebSocket connection with the given
+    /// [`Config`].
+    pub async fn accept_with_config(stream: S, config: Config) -> Result<WebSocket<S>, Error> {
+        WebSocket::accept_hdr(stream, config, |_req: &ServerRequest| Ok(Vec::new())).await
+    }
+
+    /// Accepts an incoming server-side WebSocket connection while letting
+    /// `on_request` inspect the client's HTTP Upgrade request.
+    ///
+    /// `on_request` returns either:
+    ///
+    /// - `Ok(extra_headers)` to accept the connection and append `extra_headers` (such as
+    ///   `("Sec-WebSocket-Protocol", "chat")`) to the `101 Switching Protocols` response, or
+    /// - `Err((status, body))` to reject the handshake with an HTTP error response and return
+    ///   [`Error::Handshake`].
+    pub async fn accept_hdr<F>(
+        mut stream: S,
+        config: Config,
+        on_request: F,
+    ) -> Result<WebSocket<S>, Error>
+    where
+        F: FnOnce(&ServerRequest) -> Result<Vec<(String, String)>, (u16, String)>,
+    {
+        let (head, leftover) = read_http_head(&mut stream).await?;
+        let (server_req, ws_key) = match parse_client_request(head.as_slice()) {
+            Ok(pair) => pair,
+            Err((status, extra_hdr, msg)) => {
+                let err_resp = build_http_error_response(status, extra_hdr, msg.as_str());
+                let _ = stream.write_all(err_resp.as_slice()).await;
+                let _ = stream.flush().await;
+                return Err(Error::Handshake(msg));
+            }
+        };
+
+        let extra_headers = match on_request(&server_req) {
+            Ok(hdrs) => hdrs,
+            Err((status, body)) => {
+                let err_resp = build_http_error_response(status, "", body.as_str());
+                let _ = stream.write_all(err_resp.as_slice()).await;
+                let _ = stream.flush().await;
+                return Err(Error::Handshake(
+                    format!(
+                    "handshake rejected by server ({}): {}",
+                    status, body
+                ),
+                ));
+            }
+        };
+
+        let accept_key = compute_accept_key(ws_key.as_str());
+        let response_bytes =
+            build_server_accept_response(accept_key.as_str(), extra_headers.as_slice())?;
+        stream.write_all(response_bytes.as_slice()).await?;
+        stream.flush().await?;
+
+        Ok(WebSocket::from_parts(
+            stream,
+            Role::Server,
+            config,
+            leftover,
+        ))
+    }
 }

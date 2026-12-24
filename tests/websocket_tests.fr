@@ -10,7 +10,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use crypto::{Digest, sha1::Sha1};
 use websocket::{
     ClientRequest, CloseFrame, Config, Error, Message, Role, ServerRequest, WebSocket, accept,
-    accept_hdr, accept_with_config, client_async, close_code, connect, connect_with_config,
+    close_code, connect,
 };
 
 /// In-memory duplex-like mock stream: reads from `input`, appends writes to
@@ -411,7 +411,7 @@ fn loopback_accept_hdr_subprotocol_and_rejection() {
         let server_task = task::spawn(async move {
             // Connection 1: authorized, negotiates subprotocol "chat.v2".
             let (tcp1, _) = listener.accept().await.unwrap();
-            let mut ws1 = accept_hdr(tcp1, Config::default(), |req: &ServerRequest| {
+            let mut ws1 = WebSocket::accept_hdr(tcp1, Config::default(), |req: &ServerRequest| {
                 assert_eq!(req.path, "/rooms/1?token=abc");
                 assert_eq!(req.header("X-Custom-Auth"), Some("secret"));
                 let protos = req.protocols();
@@ -431,7 +431,7 @@ fn loopback_accept_hdr_subprotocol_and_rejection() {
 
             // Connection 2: unauthorized, rejected with HTTP 401.
             let (tcp2, _) = listener.accept().await.unwrap();
-            let res2 = accept_hdr(tcp2, Config::default(), |req: &ServerRequest| {
+            let res2 = WebSocket::accept_hdr(tcp2, Config::default(), |req: &ServerRequest| {
                 if req.header("X-Custom-Auth") != Some("secret") {
                     Err((401, "unauthorized".to_string()))
                 } else {
@@ -451,7 +451,9 @@ fn loopback_accept_hdr_subprotocol_and_rejection() {
                 .header("X-Custom-Auth", "secret")
                 .protocol("chat.v1")
                 .protocol("chat.v2");
-        let (mut ws1, resp1) = connect_with_config(req1, Config::default()).await.unwrap();
+        let (mut ws1, resp1) = WebSocket::connect_with_config(req1, Config::default())
+            .await
+            .unwrap();
         assert_eq!(resp1.status, 101);
         assert_eq!(resp1.protocol(), Some("chat.v2"));
         assert_eq!(resp1.header("X-Server-Tag"), Some("fero-ws"));
@@ -487,7 +489,7 @@ fn loopback_client_async_and_auto_pong_disabled() {
                 max_frame_size: Some(1024 * 1024),
                 auto_pong: false,
             };
-            let mut ws = accept_with_config(tcp, cfg).await.unwrap();
+            let mut ws = WebSocket::accept_with_config(tcp, cfg).await.unwrap();
             // Receive Ping, manually reply with custom Pong payload.
             assert_eq!(
                 ws.read().await.unwrap(),
@@ -501,7 +503,9 @@ fn loopback_client_async_and_auto_pong_disabled() {
 
         let tcp = TcpStream::connect(addr).await.unwrap();
         let req = ClientRequest::new(format!("ws://127.0.0.1:{}/raw", addr.port()).as_str());
-        let (mut ws, resp) = client_async(req, tcp, Config::default()).await.unwrap();
+        let (mut ws, resp) = WebSocket::client_async(req, tcp, Config::default())
+            .await
+            .unwrap();
         assert_eq!(resp.status, 101);
         assert!(ws.get_ref().peer_addr().is_ok());
         ws.ping(b"req").await.unwrap();

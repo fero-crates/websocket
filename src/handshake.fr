@@ -79,7 +79,7 @@ impl HandshakeResponse {
 }
 
 /// A client's HTTP Upgrade request inspected by a server during
-/// [`accept_hdr`](crate::accept_hdr).
+/// [`WebSocket::accept_hdr`](crate::WebSocket::accept_hdr).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerRequest {
     /// Request target path (including query string if present), such as `"/ws?room=1"`.

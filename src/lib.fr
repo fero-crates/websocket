@@ -4,9 +4,9 @@
 //!
 //! This crate provides:
 //!
-//! - [`connect`] and [`WebSocket::connect_with_config`] to establish client connections over
-//!   `ws://` (plain TCP) and `wss://` (TLS over TCP), returning a [`WebSocket<Stream>`] and
-//!   [`HandshakeResponse`].
+//! - [`connect`], [`WebSocket::connect_with_config`], and [`WebSocket::connect_with_tls`] to
+//!   establish client connections over `ws://` (plain TCP) and `wss://` (TLS over TCP), returning a
+//!   [`WebSocket<Stream>`] and [`HandshakeResponse`].
 //! - [`WebSocket::client_async`] to perform a client handshake over any `AsyncRead + AsyncWrite +
 //!   Unpin` stream.
 //! - [`accept`], [`WebSocket::accept_with_config`], and [`WebSocket::accept_hdr`] to accept server
@@ -20,10 +20,10 @@
 //!
 //! Client:
 //!
-//! ```no_run
+//! ```fero,no_run
 //! use websocket::{Message, connect};
 //!
-//! async fn echo_client() -> Result<(), websocket::Error> {
+//! async fn main() -> Result<(), websocket::Error> {
 //!     let (mut ws, _resp) = connect("wss://echo.example.com/ws").await?;
 //!     ws.send_text("hello").await?;
 //!     if let Some(Message::Text(reply)) = ws.read().await? {
@@ -36,12 +36,12 @@
 //!
 //! Server:
 //!
-//! ```no_run
+//! ```fero,no_run
 //! use std::net::TcpListener;
 //!
 //! use websocket::{Message, accept};
 //!
-//! async fn echo_server() -> Result<(), websocket::Error> {
+//! async fn main() -> Result<(), websocket::Error> {
 //!     let listener = TcpListener::bind("127.0.0.1:8080").await?;
 //!     let (tcp, _) = listener.accept().await?;
 //!     let mut ws = accept(tcp).await?;
@@ -60,6 +60,7 @@ mod handshake;
 
 use std::{
     cmp,
+    fmt::{self, Debug, Formatter},
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     marker::Unpin,
     net::{IpAddr, SocketAddr, TcpStream, lookup_host},
@@ -69,7 +70,8 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use rand::{RngCore, rngs::OsRng};
-use tls::{TlsConnector, TlsStream};
+pub use tls::TlsConnector;
+use tls::TlsStream;
 use url::{Host, Url};
 
 pub use crate::{
@@ -96,6 +98,17 @@ use crate::{
 /// - `max_message_size`: `Some(64 * 1024 * 1024)` (64 MiB)
 /// - `max_frame_size`: `Some(16 * 1024 * 1024)` (16 MiB)
 /// - `auto_pong`: `true`
+///
+/// # Examples
+///
+/// ```fero
+/// use websocket::Config;
+///
+/// let mut config = Config::default();
+/// config.max_message_size = Some(4 * 1024 * 1024);
+/// config.auto_pong = false;
+/// assert_eq!(config.max_frame_size, Some(16 * 1024 * 1024));
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Config {
     /// Maximum allowed total size of a single (possibly fragmented) message in
@@ -130,6 +143,19 @@ pub enum Stream {
 }
 
 impl Unpin for Stream {}
+
+impl Debug for Stream {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            Stream::Plain(s) => f.debug_tuple("Plain").field(s).finish(),
+            Stream::Tls(s) => f
+                .debug_struct("Tls")
+                .field("local_addr", &s.get_ref().local_addr().ok())
+                .field("peer_addr", &s.get_ref().peer_addr().ok())
+                .finish(),
+        }
+    }
+}
 
 impl Stream {
     /// Returns the local socket address of the underlying TCP stream.
@@ -251,6 +277,18 @@ impl<S> WebSocket<S> {
     /// Consumes the WebSocket and returns the underlying stream.
     pub fn into_inner(self) -> S {
         self.stream
+    }
+}
+
+impl<S: Debug> Debug for WebSocket<S> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("WebSocket")
+            .field("stream", &self.stream)
+            .field("role", &self.role)
+            .field("config", &self.config)
+            .field("close_sent", &self.close_sent)
+            .field("close_received", &self.close_received)
+            .finish_non_exhaustive()
     }
 }
 
@@ -730,9 +768,64 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(stream: S) -> Result<WebS
 impl WebSocket<Stream> {
     /// Connects to a WebSocket server with custom request headers, subprotocols,
     /// and [`Config`].
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use websocket::{ClientRequest, Config, WebSocket};
+    ///
+    /// async fn main() -> Result<(), websocket::Error> {
+    ///     let req = ClientRequest::new("wss://chat.example.com/ws")
+    ///         .header("Authorization", "Bearer token")
+    ///         .protocol("chat.v1");
+    ///     let (mut ws, resp) = WebSocket::connect_with_config(req, Config::default()).await?;
+    ///     println!("negotiated protocol: {:?}", resp.protocol());
+    ///     ws.close(None).await?;
+    ///     Ok(())
+    /// }
+    /// ```
     pub async fn connect_with_config(
         req: ClientRequest,
         config: Config,
+    ) -> Result<(WebSocket<Stream>, HandshakeResponse), Error> {
+        WebSocket::connect_inner(req, config, None).await
+    }
+
+    /// Connects to a WebSocket server with custom request headers, subprotocols,
+    /// [`Config`], and a caller-supplied [`TlsConnector`].
+    ///
+    /// Use this for `wss://` connections that require custom root certificates,
+    /// client certificates (mTLS), or custom TLS protocol settings. For `ws://`
+    /// URLs, `connector` is ignored.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use websocket::{ClientRequest, Config, TlsConnector, WebSocket};
+    ///
+    /// async fn main() -> Result<(), websocket::Error> {
+    ///     let mut builder = TlsConnector::builder();
+    ///     builder.request_alpns(&["http/1.1"]);
+    ///     let connector = builder.build()?;
+    ///     let req = ClientRequest::new("wss://echo.example.com/ws");
+    ///     let (mut ws, _resp) =
+    ///         WebSocket::connect_with_tls(req, Config::default(), connector).await?;
+    ///     ws.close(None).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub async fn connect_with_tls(
+        req: ClientRequest,
+        config: Config,
+        connector: TlsConnector,
+    ) -> Result<(WebSocket<Stream>, HandshakeResponse), Error> {
+        WebSocket::connect_inner(req, config, Some(connector)).await
+    }
+
+    async fn connect_inner(
+        req: ClientRequest,
+        config: Config,
+        tls: Option<TlsConnector>,
     ) -> Result<(WebSocket<Stream>, HandshakeResponse), Error> {
         let (url, use_tls, port, _host_header, _target) = parse_ws_url(req.url.as_str())?;
 
@@ -774,11 +867,13 @@ impl WebSocket<Stream> {
         let _ = tcp.set_nodelay(true);
 
         let stream = if use_tls {
-            let mut builder = TlsConnector::builder();
-            builder.request_alpns(&["http/1.1"]);
-            let connector = match builder.build() {
-                Ok(c) => c,
-                Err(e) => return Err(Error::Tls(e.to_string())),
+            let connector = match tls {
+                Some(c) => c,
+                None => {
+                    let mut builder = TlsConnector::builder();
+                    builder.request_alpns(&["http/1.1"]);
+                    builder.build()?
+                }
             };
             let tls_domain = match url.host() {
                 Some(Host::Domain(d)) => d.to_string(),
@@ -786,10 +881,7 @@ impl WebSocket<Stream> {
                 Some(Host::Ipv6(a)) => a.to_string(),
                 None => String::new(),
             };
-            let tls_stream = match connector.connect(tls_domain.as_str(), tcp).await {
-                Ok(s) => s,
-                Err(e) => return Err(Error::Tls(e.to_string())),
-            };
+            let tls_stream = connector.connect(tls_domain.as_str(), tcp).await?;
             Stream::Tls(Box::new(tls_stream))
         } else {
             Stream::Plain(tcp)
@@ -847,6 +939,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     ///   `("Sec-WebSocket-Protocol", "chat")`) to the `101 Switching Protocols` response, or
     /// - `Err((status, body))` to reject the handshake with an HTTP error response and return
     ///   [`Error::Handshake`].
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use std::net::TcpListener;
+    ///
+    /// use websocket::{Config, ServerRequest, WebSocket};
+    ///
+    /// async fn main() -> Result<(), websocket::Error> {
+    ///     let listener = TcpListener::bind("127.0.0.1:8080").await?;
+    ///     let (tcp, _) = listener.accept().await?;
+    ///     let mut ws = WebSocket::accept_hdr(tcp, Config::default(), |req: &ServerRequest| {
+    ///         let mut matched = false;
+    ///         for p in req.protocols().iter() {
+    ///             if *p == "chat.v1" {
+    ///                 matched = true;
+    ///             }
+    ///         }
+    ///         if matched {
+    ///             Ok(vec![(
+    ///                 "Sec-WebSocket-Protocol".to_string(),
+    ///                 "chat.v1".to_string(),
+    ///             )])
+    ///         } else {
+    ///             Err((400, "unsupported subprotocol".to_string()))
+    ///         }
+    ///     })
+    ///     .await?;
+    ///     ws.send_text("connected").await?;
+    ///     Ok(())
+    /// }
+    /// ```
     pub async fn accept_hdr<F>(
         mut stream: S,
         config: Config,

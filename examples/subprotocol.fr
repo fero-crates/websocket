@@ -1,0 +1,78 @@
+//! Self-contained loopback example demonstrating custom header inspection and
+//! subprotocol negotiation with [`WebSocket::accept_hdr`] and
+//! [`WebSocket::connect_with_config`].
+//!
+//! Run with:
+//!
+//! ```sh
+//! fero run --example subprotocol
+//! ```
+
+use std::{net::TcpListener, task};
+
+use websocket::{
+    ClientRequest, CloseFrame, Config, Error, Message, ServerRequest, WebSocket, close_code,
+};
+
+async fn main() -> Result<(), Error> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+
+    let server_task = task::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let ws_res = WebSocket::accept_hdr(tcp, Config::default(), |req: &ServerRequest| {
+            if req.header("X-Auth-Token") != Some("demo-secret") {
+                return Err((401, "missing or invalid X-Auth-Token".to_string()));
+            }
+            for proto in req.protocols().iter() {
+                if *proto == "chat.v2" {
+                    return Ok(vec![
+                        ("Sec-WebSocket-Protocol".to_string(), "chat.v2".to_string()),
+                        ("X-Server".to_string(), "fero-websocket".to_string()),
+                    ]);
+                }
+            }
+            Err((400, "no supported subprotocol offered".to_string()))
+        })
+        .await;
+
+        if let Ok(mut ws) = ws_res {
+            while let Ok(Some(msg)) = ws.read().await {
+                match msg {
+                    Message::Text(text) => {
+                        let reply = format!("echo({})", text);
+                        let _ = ws.send_text(reply.as_str()).await;
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let url = format!("ws://127.0.0.1:{}/chat", port);
+    let req = ClientRequest::new(url.as_str())
+        .header("X-Auth-Token", "demo-secret")
+        .protocol("chat.v1")
+        .protocol("chat.v2");
+
+    let (mut client, resp) = WebSocket::connect_with_config(req, Config::default()).await?;
+    println!("handshake status: {}", resp.status);
+    println!("negotiated subprotocol: {:?}", resp.protocol());
+    println!("server header: {:?}", resp.header("X-Server"));
+
+    client.send_text("hello subprotocol").await?;
+    if let Some(Message::Text(reply)) = client.read().await? {
+        println!("received: {}", reply);
+    }
+
+    client
+        .close(Some(CloseFrame::new(close_code::NORMAL, "goodbye")))
+        .await?;
+    let _ = client.read().await?;
+
+    let _ = server_task.await;
+    Ok(())
+}

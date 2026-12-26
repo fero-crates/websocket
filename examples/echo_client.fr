@@ -1,0 +1,40 @@
+//! Async WebSocket echo client example.
+//!
+//! Start `echo_server` first, then run:
+//!
+//! ```sh
+//! fero run --example echo_client
+//! fero run --example echo_client -- ws://127.0.0.1:8080/ws
+//! ```
+
+use std::env;
+
+use websocket::{CloseFrame, Error, Message, close_code, connect};
+
+async fn main() -> Result<(), Error> {
+    let mut args = env::args();
+    let _prog = args.next();
+    let url = match args.next() {
+        Some(u) => u,
+        None => "ws://127.0.0.1:8080".to_string(),
+    };
+
+    let (mut ws, resp) = connect(url.as_str()).await?;
+    println!("connected to {} (HTTP {})", url, resp.status);
+
+    ws.send_text("hello from fero websocket!").await?;
+    if let Some(Message::Text(reply)) = ws.read().await? {
+        println!("text reply: {}", reply);
+    }
+
+    ws.ping(b"heartbeat").await?;
+    if let Some(Message::Pong(payload)) = ws.read().await? {
+        println!("pong payload: {} bytes", payload.len());
+    }
+
+    ws.close(Some(CloseFrame::new(close_code::NORMAL, "done")))
+        .await?;
+    let _ = ws.read().await?;
+    println!("closed cleanly");
+    Ok(())
+}

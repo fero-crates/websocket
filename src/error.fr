@@ -17,7 +17,7 @@ pub enum Error {
     /// An invalid or unsupported WebSocket URL.
     Url(String),
     /// A TLS configuration or handshake error.
-    Tls(String),
+    Tls(tls::Error),
     /// Invalid UTF-8 in a text message or close frame reason.
     Utf8,
     /// A frame or message exceeded the configured size limit.
@@ -33,7 +33,7 @@ impl Display for Error {
             Error::Protocol(msg) => f.write_fmt(format_args!("protocol error: {}", msg)),
             Error::Handshake(msg) => f.write_fmt(format_args!("handshake error: {}", msg)),
             Error::Url(msg) => f.write_fmt(format_args!("URL error: {}", msg)),
-            Error::Tls(msg) => f.write_fmt(format_args!("TLS error: {}", msg)),
+            Error::Tls(e) => f.write_fmt(format_args!("TLS error: {}", e)),
             Error::Utf8 => f.write_str("invalid UTF-8 sequence"),
             Error::Capacity(msg) => f.write_fmt(format_args!("capacity limit exceeded: {}", msg)),
             Error::AlreadyClosed => f.write_str("connection already closed"),
@@ -45,6 +45,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),
+            Error::Tls(e) => Some(e),
             _ => None,
         }
     }
@@ -53,5 +54,11 @@ impl std::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Error {
         Error::Io(e)
+    }
+}
+
+impl From<tls::Error> for Error {
+    fn from(e: tls::Error) -> Error {
+        Error::Tls(e)
     }
 }

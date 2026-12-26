@@ -1,0 +1,55 @@
+//! Async WebSocket echo server example.
+//!
+//! Run with:
+//!
+//! ```sh
+//! fero run --example echo_server
+//! fero run --example echo_server -- 127.0.0.1:9000
+//! ```
+
+use std::{env, net::TcpListener, task};
+
+use websocket::{Error, Message, accept};
+
+async fn main() -> Result<(), Error> {
+    let mut args = env::args();
+    let _prog = args.next();
+    let addr = match args.next() {
+        Some(a) => a,
+        None => "127.0.0.1:8080".to_string(),
+    };
+
+    let listener = TcpListener::bind(addr.as_str()).await?;
+    println!("WebSocket echo server listening on ws://{}", addr);
+
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        task::spawn(async move {
+            match accept(stream).await {
+                Ok(mut ws) => {
+                    println!("client connected: {}", peer);
+                    while let Ok(Some(msg)) = ws.read().await {
+                        match msg {
+                            Message::Text(text) => {
+                                if ws.send_text(text.as_str()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Message::Binary(data) => {
+                                if ws.send_binary(data.as_slice()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                    println!("client disconnected: {}", peer);
+                }
+                Err(e) => {
+                    println!("handshake failed from {}: {}", peer, e);
+                }
+            }
+        });
+    }
+}

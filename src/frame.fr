@@ -43,6 +43,16 @@ pub(crate) fn is_valid_wire_code(code: u16) -> bool {
 }
 
 /// The status code and UTF-8 reason payload of a WebSocket Close frame.
+///
+/// # Examples
+///
+/// ```fero
+/// use websocket::{CloseFrame, close_code};
+///
+/// let frame = CloseFrame::new(close_code::NORMAL, "shutting down");
+/// assert_eq!(frame.code, 1000);
+/// assert_eq!(frame.reason, "shutting down");
+/// ```
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CloseFrame {
     /// RFC 6455 close status code (see [`close_code`]).

@@ -3,11 +3,12 @@ use std::{
     io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     pin::Pin,
-    task::{self, Context, Poll, block_on},
+    task::{self, Context, Poll},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use crypto::{Digest, sha1::Sha1};
+use tls::{Certificate, Identity, TlsAcceptor, TlsConnector};
 use websocket::{
     ClientRequest, CloseFrame, Config, Error, Message, Role, ServerRequest, WebSocket, accept,
     close_code, connect,
@@ -120,452 +121,438 @@ fn test_accept_key(key: &str) -> String {
 }
 
 #[test]
-fn decode_7bit_16bit_64bit_frames_chunked() {
-    block_on(async {
-        let mut wire = Vec::new();
-        let p7 = vec![0x11u8; 100];
-        let p16 = vec![0x22u8; 500];
-        let p64 = vec![0x33u8; 70000];
-        let mask = [0x12u8, 0x34u8, 0x56u8, 0x78u8];
+async fn decode_7bit_16bit_64bit_frames_chunked() {
+    let mut wire = Vec::new();
+    let p7 = vec![0x11u8; 100];
+    let p16 = vec![0x22u8; 500];
+    let p64 = vec![0x33u8; 70000];
+    let mask = [0x12u8, 0x34u8, 0x56u8, 0x78u8];
 
-        wire.extend_from_slice(raw_frame(0x82, Some(mask), p7.as_slice()).as_slice());
-        wire.extend_from_slice(raw_frame(0x82, Some(mask), p16.as_slice()).as_slice());
-        wire.extend_from_slice(raw_frame(0x82, Some(mask), p64.as_slice()).as_slice());
+    wire.extend_from_slice(raw_frame(0x82, Some(mask), p7.as_slice()).as_slice());
+    wire.extend_from_slice(raw_frame(0x82, Some(mask), p16.as_slice()).as_slice());
+    wire.extend_from_slice(raw_frame(0x82, Some(mask), p64.as_slice()).as_slice());
 
-        // Read in small 13-byte chunks to exercise buffered header/payload
-        // stitching.
-        let mock = MockStream::chunked(wire, 13);
-        let mut ws = WebSocket::from_raw_socket(mock, Role::Server, Config::default());
+    // Read in small 13-byte chunks to exercise buffered header/payload
+    // stitching.
+    let mock = MockStream::chunked(wire, 13);
+    let mut ws = WebSocket::from_raw_socket(mock, Role::Server, Config::default());
 
-        assert_eq!(ws.read().await.unwrap(), Some(Message::Binary(p7)));
-        assert_eq!(ws.read().await.unwrap(), Some(Message::Binary(p16)));
-        assert_eq!(ws.read().await.unwrap(), Some(Message::Binary(p64)));
-        assert_eq!(ws.read().await.unwrap(), None);
+    assert_eq!(ws.read().await.unwrap(), Some(Message::Binary(p7)));
+    assert_eq!(ws.read().await.unwrap(), Some(Message::Binary(p16)));
+    assert_eq!(ws.read().await.unwrap(), Some(Message::Binary(p64)));
+    assert_eq!(ws.read().await.unwrap(), None);
+}
+
+#[test]
+async fn fragmented_text_with_split_utf8_and_interleaved_ping() {
+    let mask = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8];
+    // "hello 🌍!" where "🌍" is 4 UTF-8 bytes: F0 9F 8C 8D
+    // Split right in the middle of the 4-byte UTF-8 sequence across
+    // fragments!
+    let part1: [u8; 8] = [b'h', b'e', b'l', b'l', b'o', b' ', 0xF0, 0x9F];
+    let part2: [u8; 3] = [0x8C, 0x8D, b'!'];
+
+    let mut wire = Vec::new();
+    // Fragment 1: Text, FIN=0
+    wire.extend_from_slice(raw_frame(0x01, Some(mask), &part1).as_slice());
+    // Interleaved Ping: FIN=1, opcode=0x9
+    wire.extend_from_slice(raw_frame(0x89, Some(mask), b"mid-ping").as_slice());
+    // Fragment 2: Continuation, FIN=1
+    wire.extend_from_slice(raw_frame(0x80, Some(mask), &part2).as_slice());
+
+    let mock = MockStream::new(wire);
+    let mut ws = WebSocket::from_raw_socket(mock, Role::Server, Config::default());
+
+    // Interleaved Ping is delivered immediately and auto-replied with Pong.
+    let m1 = ws.read().await.unwrap();
+    assert_eq!(m1, Some(Message::Ping(b"mid-ping".to_vec())));
+
+    // Reassembled text message follows with intact UTF-8.
+    let m2 = ws.read().await.unwrap();
+    assert_eq!(m2, Some(Message::Text("hello 🌍!".to_string())));
+
+    // Verify server emitted an unmasked Pong frame with payload "mid-ping".
+    let inner = ws.into_inner();
+    let expected_pong = raw_frame(0x8A, None, b"mid-ping");
+    assert_eq!(inner.output, expected_pong);
+}
+
+#[test]
+async fn protocol_error_rejections() {
+    let mask = [1u8, 2, 3, 4];
+
+    // 1. Unmasked client frame rejected by server.
+    let mut server = WebSocket::from_raw_socket(
+        MockStream::new(raw_frame(0x81, None, b"hi")),
+        Role::Server,
+        Config::default(),
+    );
+    assert!(match server.read().await {
+        Err(Error::Protocol(_)) => true,
+        _ => false,
+    });
+
+    // 2. Masked server frame rejected by client.
+    let mut client = WebSocket::from_raw_socket(
+        MockStream::new(raw_frame(0x81, Some(mask), b"hi")),
+        Role::Client,
+        Config::default(),
+    );
+    assert!(match client.read().await {
+        Err(Error::Protocol(_)) => true,
+        _ => false,
+    });
+
+    // 3. Non-zero RSV1 bit rejected.
+    let mut rsv_ws = WebSocket::from_raw_socket(
+        MockStream::new(raw_frame(0xC1, Some(mask), b"hi")),
+        Role::Server,
+        Config::default(),
+    );
+    assert!(match rsv_ws.read().await {
+        Err(Error::Protocol(_)) => true,
+        _ => false,
+    });
+
+    // 4. Control frame > 125 bytes rejected.
+    let big_ping = vec![b'x'; 126];
+    let mut big_ctrl_ws = WebSocket::from_raw_socket(
+        MockStream::new(raw_frame(0x89, Some(mask), big_ping.as_slice())),
+        Role::Server,
+        Config::default(),
+    );
+    assert!(match big_ctrl_ws.read().await {
+        Err(Error::Protocol(_)) => true,
+        _ => false,
+    });
+
+    // 5. Fragmented control frame (FIN=0 on Ping) rejected.
+    let mut frag_ctrl_ws = WebSocket::from_raw_socket(
+        MockStream::new(raw_frame(0x09, Some(mask), b"ping")),
+        Role::Server,
+        Config::default(),
+    );
+    assert!(match frag_ctrl_ws.read().await {
+        Err(Error::Protocol(_)) => true,
+        _ => false,
+    });
+
+    // 6. Invalid UTF-8 in Text frame rejected with Error::Utf8.
+    let mut utf8_ws = WebSocket::from_raw_socket(
+        MockStream::new(raw_frame(0x81, Some(mask), &[0xFF, 0xFE, 0xFD])),
+        Role::Server,
+        Config::default(),
+    );
+    assert!(match utf8_ws.read().await {
+        Err(Error::Utf8) => true,
+        _ => false,
+    });
+
+    // 7. Unexpected continuation frame rejected.
+    let mut cont_ws = WebSocket::from_raw_socket(
+        MockStream::new(raw_frame(0x80, Some(mask), b"orphan")),
+        Role::Server,
+        Config::default(),
+    );
+    assert!(match cont_ws.read().await {
+        Err(Error::Protocol(_)) => true,
+        _ => false,
+    });
+
+    // 8. Reserved opcode (0x3) rejected.
+    let mut op_ws = WebSocket::from_raw_socket(
+        MockStream::new(raw_frame(0x83, Some(mask), b"bad")),
+        Role::Server,
+        Config::default(),
+    );
+    assert!(match op_ws.read().await {
+        Err(Error::Protocol(_)) => true,
+        _ => false,
+    });
+
+    // 9. Capacity limit enforcement (max_frame_size and max_message_size).
+    let small_cfg = Config {
+        max_message_size: Some(10),
+        max_frame_size: Some(6),
+        auto_pong: true,
+    };
+    let mut cap_frame_ws = WebSocket::from_raw_socket(
+        MockStream::new(raw_frame(0x82, Some(mask), b"1234567")),
+        Role::Server,
+        small_cfg,
+    );
+    assert!(match cap_frame_ws.read().await {
+        Err(Error::Capacity(_)) => true,
+        _ => false,
+    });
+
+    let mut frag_over = Vec::new();
+    frag_over.extend_from_slice(raw_frame(0x02, Some(mask), b"123456").as_slice());
+    frag_over.extend_from_slice(raw_frame(0x80, Some(mask), b"78901").as_slice());
+    let mut cap_msg_ws =
+        WebSocket::from_raw_socket(MockStream::new(frag_over), Role::Server, small_cfg);
+    assert!(match cap_msg_ws.read().await {
+        Err(Error::Capacity(_)) => true,
+        _ => false,
     });
 }
 
 #[test]
-fn fragmented_text_with_split_utf8_and_interleaved_ping() {
-    block_on(async {
-        let mask = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8];
-        // "hello 🌍!" where "🌍" is 4 UTF-8 bytes: F0 9F 8C 8D
-        // Split right in the middle of the 4-byte UTF-8 sequence across
-        // fragments!
-        let part1: [u8; 8] = [b'h', b'e', b'l', b'l', b'o', b' ', 0xF0, 0x9F];
-        let part2: [u8; 3] = [0x8C, 0x8D, b'!'];
+async fn handshake_preserves_trailing_websocket_frames() {
+    let mask = [0x44u8, 0x55, 0x66, 0x77];
+    // Client HTTP Upgrade immediately followed by a masked Text frame in
+    // the very same buffer!
+    let mut combined = b"GET /early HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        .to_vec();
+    combined.extend_from_slice(raw_frame(0x81, Some(mask), b"pipelined!").as_slice());
 
-        let mut wire = Vec::new();
-        // Fragment 1: Text, FIN=0
-        wire.extend_from_slice(raw_frame(0x01, Some(mask), &part1).as_slice());
-        // Interleaved Ping: FIN=1, opcode=0x9
-        wire.extend_from_slice(raw_frame(0x89, Some(mask), b"mid-ping").as_slice());
-        // Fragment 2: Continuation, FIN=1
-        wire.extend_from_slice(raw_frame(0x80, Some(mask), &part2).as_slice());
-
-        let mock = MockStream::new(wire);
-        let mut ws = WebSocket::from_raw_socket(mock, Role::Server, Config::default());
-
-        // Interleaved Ping is delivered immediately and auto-replied with Pong.
-        let m1 = ws.read().await.unwrap();
-        assert_eq!(m1, Some(Message::Ping(b"mid-ping".to_vec())));
-
-        // Reassembled text message follows with intact UTF-8.
-        let m2 = ws.read().await.unwrap();
-        assert_eq!(m2, Some(Message::Text("hello 🌍!".to_string())));
-
-        // Verify server emitted an unmasked Pong frame with payload "mid-ping".
-        let inner = ws.into_inner();
-        let expected_pong = raw_frame(0x8A, None, b"mid-ping");
-        assert_eq!(inner.output, expected_pong);
-    });
+    let mock = MockStream::new(combined);
+    let mut ws = accept(mock).await.unwrap();
+    let msg = ws.read().await.unwrap();
+    assert_eq!(msg, Some(Message::Text("pipelined!".to_string())));
 }
 
 #[test]
-fn protocol_error_rejections() {
-    block_on(async {
-        let mask = [1u8, 2, 3, 4];
+async fn loopback_tcp_full_lifecycle() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
 
-        // 1. Unmasked client frame rejected by server.
-        let mut server = WebSocket::from_raw_socket(
-            MockStream::new(raw_frame(0x81, None, b"hi")),
-            Role::Server,
-            Config::default(),
-        );
-        assert!(match server.read().await {
-            Err(Error::Protocol(_)) => true,
-            _ => false,
-        });
-
-        // 2. Masked server frame rejected by client.
-        let mut client = WebSocket::from_raw_socket(
-            MockStream::new(raw_frame(0x81, Some(mask), b"hi")),
-            Role::Client,
-            Config::default(),
-        );
-        assert!(match client.read().await {
-            Err(Error::Protocol(_)) => true,
-            _ => false,
-        });
-
-        // 3. Non-zero RSV1 bit rejected.
-        let mut rsv_ws = WebSocket::from_raw_socket(
-            MockStream::new(raw_frame(0xC1, Some(mask), b"hi")),
-            Role::Server,
-            Config::default(),
-        );
-        assert!(match rsv_ws.read().await {
-            Err(Error::Protocol(_)) => true,
-            _ => false,
-        });
-
-        // 4. Control frame > 125 bytes rejected.
-        let big_ping = vec![b'x'; 126];
-        let mut big_ctrl_ws = WebSocket::from_raw_socket(
-            MockStream::new(raw_frame(0x89, Some(mask), big_ping.as_slice())),
-            Role::Server,
-            Config::default(),
-        );
-        assert!(match big_ctrl_ws.read().await {
-            Err(Error::Protocol(_)) => true,
-            _ => false,
-        });
-
-        // 5. Fragmented control frame (FIN=0 on Ping) rejected.
-        let mut frag_ctrl_ws = WebSocket::from_raw_socket(
-            MockStream::new(raw_frame(0x09, Some(mask), b"ping")),
-            Role::Server,
-            Config::default(),
-        );
-        assert!(match frag_ctrl_ws.read().await {
-            Err(Error::Protocol(_)) => true,
-            _ => false,
-        });
-
-        // 6. Invalid UTF-8 in Text frame rejected with Error::Utf8.
-        let mut utf8_ws = WebSocket::from_raw_socket(
-            MockStream::new(raw_frame(0x81, Some(mask), &[0xFF, 0xFE, 0xFD])),
-            Role::Server,
-            Config::default(),
-        );
-        assert!(match utf8_ws.read().await {
-            Err(Error::Utf8) => true,
-            _ => false,
-        });
-
-        // 7. Unexpected continuation frame rejected.
-        let mut cont_ws = WebSocket::from_raw_socket(
-            MockStream::new(raw_frame(0x80, Some(mask), b"orphan")),
-            Role::Server,
-            Config::default(),
-        );
-        assert!(match cont_ws.read().await {
-            Err(Error::Protocol(_)) => true,
-            _ => false,
-        });
-
-        // 8. Reserved opcode (0x3) rejected.
-        let mut op_ws = WebSocket::from_raw_socket(
-            MockStream::new(raw_frame(0x83, Some(mask), b"bad")),
-            Role::Server,
-            Config::default(),
-        );
-        assert!(match op_ws.read().await {
-            Err(Error::Protocol(_)) => true,
-            _ => false,
-        });
-
-        // 9. Capacity limit enforcement (max_frame_size and max_message_size).
-        let small_cfg = Config {
-            max_message_size: Some(10),
-            max_frame_size: Some(6),
-            auto_pong: true,
-        };
-        let mut cap_frame_ws = WebSocket::from_raw_socket(
-            MockStream::new(raw_frame(0x82, Some(mask), b"1234567")),
-            Role::Server,
-            small_cfg,
-        );
-        assert!(match cap_frame_ws.read().await {
-            Err(Error::Capacity(_)) => true,
-            _ => false,
-        });
-
-        let mut frag_over = Vec::new();
-        frag_over.extend_from_slice(raw_frame(0x02, Some(mask), b"123456").as_slice());
-        frag_over.extend_from_slice(raw_frame(0x80, Some(mask), b"78901").as_slice());
-        let mut cap_msg_ws =
-            WebSocket::from_raw_socket(MockStream::new(frag_over), Role::Server, small_cfg);
-        assert!(match cap_msg_ws.read().await {
-            Err(Error::Capacity(_)) => true,
-            _ => false,
-        });
-    });
-}
-
-#[test]
-fn handshake_preserves_trailing_websocket_frames() {
-    block_on(async {
-        let mask = [0x44u8, 0x55, 0x66, 0x77];
-        // Client HTTP Upgrade immediately followed by a masked Text frame in
-        // the very same buffer!
-        let mut combined = b"GET /early HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-            .to_vec();
-        combined.extend_from_slice(raw_frame(0x81, Some(mask), b"pipelined!").as_slice());
-
-        let mock = MockStream::new(combined);
-        let mut ws = accept(mock).await.unwrap();
-        let msg = ws.read().await.unwrap();
-        assert_eq!(msg, Some(Message::Text("pipelined!".to_string())));
-    });
-}
-
-#[test]
-fn loopback_tcp_full_lifecycle() {
-    block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        let server_task = task::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut ws = accept(tcp).await.unwrap();
-            while let Some(msg) = ws.read().await.unwrap() {
-                match msg {
-                    Message::Text(t) => {
-                        ws.send_text(t.as_str()).await.unwrap();
-                    }
-                    Message::Binary(b) => {
-                        ws.send_binary(b.as_slice()).await.unwrap();
-                    }
-                    Message::Ping(_) => {
-                        // auto_pong already sent the Pong!
-                    }
-                    Message::Pong(_) => {}
-                    Message::Close(cf) => {
-                        assert_eq!(cf, Some(CloseFrame::new(close_code::NORMAL, "done")));
-                        // Subsequent read after Close returns Ok(None).
-                        assert_eq!(ws.read().await.unwrap(), None);
-                        // Sending after Close returns AlreadyClosed.
-                        assert!(match ws.send_text("too late").await {
-                            Err(Error::AlreadyClosed) => true,
-                            _ => false,
-                        });
-                        break;
-                    }
+    let server_task = task::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept(tcp).await.unwrap();
+        while let Some(msg) = ws.read().await.unwrap() {
+            match msg {
+                Message::Text(t) => {
+                    ws.send_text(t.as_str()).await.unwrap();
+                }
+                Message::Binary(b) => {
+                    ws.send_binary(b.as_slice()).await.unwrap();
+                }
+                Message::Ping(_) => {
+                    // auto_pong already sent the Pong!
+                }
+                Message::Pong(_) => {}
+                Message::Close(cf) => {
+                    assert_eq!(cf, Some(CloseFrame::new(close_code::NORMAL, "done")));
+                    // Subsequent read after Close returns Ok(None).
+                    assert_eq!(ws.read().await.unwrap(), None);
+                    // Sending after Close returns AlreadyClosed.
+                    assert!(match ws.send_text("too late").await {
+                        Err(Error::AlreadyClosed) => true,
+                        _ => false,
+                    });
+                    break;
                 }
             }
-        });
-
-        let url = format!("ws://127.0.0.1:{}/echo", port);
-        let (mut client, resp) = connect(url.as_str()).await.unwrap();
-        assert_eq!(resp.status, 101);
-
-        // 1. Text message (including Unicode).
-        client.send_text("hello fero websocket 🚀").await.unwrap();
-        assert_eq!(
-            client.read().await.unwrap(),
-            Some(Message::Text("hello fero websocket 🚀".to_string()))
-        );
-
-        // 2. Binary message (16-bit length tier).
-        let bin16 = vec![0x5Au8; 1024];
-        client.send_binary(bin16.as_slice()).await.unwrap();
-        assert_eq!(client.read().await.unwrap(), Some(Message::Binary(bin16)));
-
-        // 3. Large > 70 KB payload (64-bit extended length tier).
-        let mut large = Vec::with_capacity(75000);
-        let mut i = 0;
-        while i < 75000 {
-            large.push(((i * 17 + 3) & 0xFF) as u8);
-            i += 1;
         }
-        client.send_binary(large.as_slice()).await.unwrap();
-        assert_eq!(client.read().await.unwrap(), Some(Message::Binary(large)));
-
-        // 4. Ping -> automatic Pong from server.
-        client.ping(b"are-you-there").await.unwrap();
-        assert_eq!(
-            client.read().await.unwrap(),
-            Some(Message::Pong(b"are-you-there".to_vec()))
-        );
-
-        // 5. Close handshake.
-        let cf = CloseFrame::new(close_code::NORMAL, "done");
-        client.close(Some(cf.clone())).await.unwrap();
-        assert!(match client.send_text("after close").await {
-            Err(Error::AlreadyClosed) => true,
-            _ => false,
-        });
-        assert_eq!(client.read().await.unwrap(), Some(Message::Close(Some(cf))));
-        assert_eq!(client.read().await.unwrap(), None);
-
-        server_task.await.unwrap();
     });
+
+    let url = format!("ws://127.0.0.1:{}/echo", port);
+    let (mut client, resp) = connect(url.as_str()).await.unwrap();
+    assert_eq!(resp.status, 101);
+    let dbg = format!("{:?}", client);
+    assert!(dbg.contains("WebSocket"));
+    assert!(dbg.contains("Plain"));
+
+    // 1. Text message (including Unicode).
+    client.send_text("hello fero websocket 🚀").await.unwrap();
+    assert_eq!(
+        client.read().await.unwrap(),
+        Some(Message::Text("hello fero websocket 🚀".to_string()))
+    );
+
+    // 2. Binary message (16-bit length tier).
+    let bin16 = vec![0x5Au8; 1024];
+    client.send_binary(bin16.as_slice()).await.unwrap();
+    assert_eq!(client.read().await.unwrap(), Some(Message::Binary(bin16)));
+
+    // 3. Large > 70 KB payload (64-bit extended length tier).
+    let mut large = Vec::with_capacity(75000);
+    let mut i = 0;
+    while i < 75000 {
+        large.push(((i * 17 + 3) & 0xFF) as u8);
+        i += 1;
+    }
+    client.send_binary(large.as_slice()).await.unwrap();
+    assert_eq!(client.read().await.unwrap(), Some(Message::Binary(large)));
+
+    // 4. Ping -> automatic Pong from server.
+    client.ping(b"are-you-there").await.unwrap();
+    assert_eq!(
+        client.read().await.unwrap(),
+        Some(Message::Pong(b"are-you-there".to_vec()))
+    );
+
+    // 5. Close handshake.
+    let cf = CloseFrame::new(close_code::NORMAL, "done");
+    client.close(Some(cf.clone())).await.unwrap();
+    assert!(match client.send_text("after close").await {
+        Err(Error::AlreadyClosed) => true,
+        _ => false,
+    });
+    assert_eq!(client.read().await.unwrap(), Some(Message::Close(Some(cf))));
+    assert_eq!(client.read().await.unwrap(), None);
+
+    server_task.await.unwrap();
 }
 
 #[test]
-fn loopback_accept_hdr_subprotocol_and_rejection() {
-    block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+async fn loopback_accept_hdr_subprotocol_and_rejection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
 
-        let server_task = task::spawn(async move {
-            // Connection 1: authorized, negotiates subprotocol "chat.v2".
-            let (tcp1, _) = listener.accept().await.unwrap();
-            let mut ws1 = WebSocket::accept_hdr(tcp1, Config::default(), |req: &ServerRequest| {
-                assert_eq!(req.path, "/rooms/1?token=abc");
-                assert_eq!(req.header("X-Custom-Auth"), Some("secret"));
-                let protos = req.protocols();
-                assert_eq!(protos, vec!["chat.v1", "chat.v2"]);
-                Ok(vec![
-                    ("Sec-WebSocket-Protocol".to_string(), "chat.v2".to_string()),
-                    ("X-Server-Tag".to_string(), "fero-ws".to_string()),
-                ])
-            })
-            .await
-            .unwrap();
-            if let Some(Message::Text(t)) = ws1.read().await.unwrap() {
-                let reply = format!("ok:{}", t);
-                ws1.send_text(reply.as_str()).await.unwrap();
+    let server_task = task::spawn(async move {
+        // Connection 1: authorized, negotiates subprotocol "chat.v2".
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut ws1 = WebSocket::accept_hdr(tcp1, Config::default(), |req: &ServerRequest| {
+            assert_eq!(req.path, "/rooms/1?token=abc");
+            assert_eq!(req.header("X-Custom-Auth"), Some("secret"));
+            let protos = req.protocols();
+            assert_eq!(protos, vec!["chat.v1", "chat.v2"]);
+            Ok(vec![
+                ("Sec-WebSocket-Protocol".to_string(), "chat.v2".to_string()),
+                ("X-Server-Tag".to_string(), "fero-ws".to_string()),
+            ])
+        })
+        .await
+        .unwrap();
+        if let Some(Message::Text(t)) = ws1.read().await.unwrap() {
+            let reply = format!("ok:{}", t);
+            ws1.send_text(reply.as_str()).await.unwrap();
+        }
+        let _ = ws1.close(None).await;
+
+        // Connection 2: unauthorized, rejected with HTTP 401.
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let res2 = WebSocket::accept_hdr(tcp2, Config::default(), |req: &ServerRequest| {
+            if req.header("X-Custom-Auth") != Some("secret") {
+                Err((401, "unauthorized".to_string()))
+            } else {
+                Ok(Vec::new())
             }
-            let _ = ws1.close(None).await;
-
-            // Connection 2: unauthorized, rejected with HTTP 401.
-            let (tcp2, _) = listener.accept().await.unwrap();
-            let res2 = WebSocket::accept_hdr(tcp2, Config::default(), |req: &ServerRequest| {
-                if req.header("X-Custom-Auth") != Some("secret") {
-                    Err((401, "unauthorized".to_string()))
-                } else {
-                    Ok(Vec::new())
-                }
-            })
-            .await;
-            assert!(match res2 {
-                Err(Error::Handshake(_)) => true,
-                _ => false,
-            });
-        });
-
-        // Client 1: succeeds with negotiated subprotocol and custom header.
-        let req1 =
-            ClientRequest::new(format!("ws://127.0.0.1:{}/rooms/1?token=abc", port).as_str())
-                .header("X-Custom-Auth", "secret")
-                .protocol("chat.v1")
-                .protocol("chat.v2");
-        let (mut ws1, resp1) = WebSocket::connect_with_config(req1, Config::default())
-            .await
-            .unwrap();
-        assert_eq!(resp1.status, 101);
-        assert_eq!(resp1.protocol(), Some("chat.v2"));
-        assert_eq!(resp1.header("X-Server-Tag"), Some("fero-ws"));
-        ws1.send_text("hello").await.unwrap();
-        assert_eq!(
-            ws1.read().await.unwrap(),
-            Some(Message::Text("ok:hello".to_string()))
-        );
-        let _ = ws1.read().await;
-
-        // Client 2: rejected by server with 401.
-        let url2 = format!("ws://127.0.0.1:{}/rooms/1", port);
-        let res2 = connect(url2.as_str()).await;
+        })
+        .await;
         assert!(match res2 {
             Err(Error::Handshake(_)) => true,
             _ => false,
         });
-
-        server_task.await.unwrap();
     });
+
+    // Client 1: succeeds with negotiated subprotocol and custom header.
+    let req1 = ClientRequest::new(format!("ws://127.0.0.1:{}/rooms/1?token=abc", port).as_str())
+        .header("X-Custom-Auth", "secret")
+        .protocol("chat.v1")
+        .protocol("chat.v2");
+    let (mut ws1, resp1) = WebSocket::connect_with_config(req1, Config::default())
+        .await
+        .unwrap();
+    assert_eq!(resp1.status, 101);
+    assert_eq!(resp1.protocol(), Some("chat.v2"));
+    assert_eq!(resp1.header("X-Server-Tag"), Some("fero-ws"));
+    ws1.send_text("hello").await.unwrap();
+    assert_eq!(
+        ws1.read().await.unwrap(),
+        Some(Message::Text("ok:hello".to_string()))
+    );
+    let _ = ws1.read().await;
+
+    // Client 2: rejected by server with 401.
+    let url2 = format!("ws://127.0.0.1:{}/rooms/1", port);
+    let res2 = connect(url2.as_str()).await;
+    assert!(match res2 {
+        Err(Error::Handshake(_)) => true,
+        _ => false,
+    });
+
+    server_task.await.unwrap();
 }
 
 #[test]
-fn loopback_client_async_and_auto_pong_disabled() {
-    block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+async fn loopback_client_async_and_auto_pong_disabled() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
 
-        let server_task = task::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let cfg = Config {
-                max_message_size: Some(1024 * 1024),
-                max_frame_size: Some(1024 * 1024),
-                auto_pong: false,
-            };
-            let mut ws = WebSocket::accept_with_config(tcp, cfg).await.unwrap();
-            // Receive Ping, manually reply with custom Pong payload.
-            assert_eq!(
-                ws.read().await.unwrap(),
-                Some(Message::Ping(b"req".to_vec()))
-            );
-            ws.send(Message::Pong(b"manual-pong".to_vec()))
-                .await
-                .unwrap();
-            let _ = ws.close(None).await;
-        });
-
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let req = ClientRequest::new(format!("ws://127.0.0.1:{}/raw", addr.port()).as_str());
-        let (mut ws, resp) = WebSocket::client_async(req, tcp, Config::default())
+    let server_task = task::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let cfg = Config {
+            max_message_size: Some(1024 * 1024),
+            max_frame_size: Some(1024 * 1024),
+            auto_pong: false,
+        };
+        let mut ws = WebSocket::accept_with_config(tcp, cfg).await.unwrap();
+        // Receive Ping, manually reply with custom Pong payload.
+        assert_eq!(
+            ws.read().await.unwrap(),
+            Some(Message::Ping(b"req".to_vec()))
+        );
+        ws.send(Message::Pong(b"manual-pong".to_vec()))
             .await
             .unwrap();
-        assert_eq!(resp.status, 101);
-        assert!(ws.get_ref().peer_addr().is_ok());
-        ws.ping(b"req").await.unwrap();
-        assert_eq!(
-            ws.read().await.unwrap(),
-            Some(Message::Pong(b"manual-pong".to_vec()))
-        );
-        let _ = ws.read().await;
-        let _tcp = ws.into_inner();
-
-        server_task.await.unwrap();
+        let _ = ws.close(None).await;
     });
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let req = ClientRequest::new(format!("ws://127.0.0.1:{}/raw", addr.port()).as_str());
+    let (mut ws, resp) = WebSocket::client_async(req, tcp, Config::default())
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 101);
+    assert!(ws.get_ref().peer_addr().is_ok());
+    ws.ping(b"req").await.unwrap();
+    assert_eq!(
+        ws.read().await.unwrap(),
+        Some(Message::Pong(b"manual-pong".to_vec()))
+    );
+    let _ = ws.read().await;
+    let _tcp = ws.into_inner();
+
+    server_task.await.unwrap();
 }
 
 #[test]
-fn loopback_server_sends_trailing_frame_with_101() {
-    block_on(async {
-        // Test client_async preserves WebSocket bytes appended right after
-        // the server's HTTP 101 response headers in the same read.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+async fn loopback_server_sends_trailing_frame_with_101() {
+    // Test client_async preserves WebSocket bytes appended right after
+    // the server's HTTP 101 response headers in the same read.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
 
-        let server_task = task::spawn(async move {
-            let (mut tcp, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let n = std::io::AsyncReadExt::read(&mut tcp, &mut buf)
-                .await
-                .unwrap();
-            let req_text = std::str::from_utf8(&buf[..n]).unwrap();
-            let mut ws_key = String::new();
-            for line in req_text.split("\r\n") {
-                if line.starts_with("Sec-WebSocket-Key:") {
-                    ws_key = line[18..].trim().to_string();
-                }
+    let server_task = task::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = std::io::AsyncReadExt::read(&mut tcp, &mut buf)
+            .await
+            .unwrap();
+        let req_text = std::str::from_utf8(&buf[..n]).unwrap();
+        let mut ws_key = String::new();
+        for line in req_text.split("\r\n") {
+            if line.starts_with("Sec-WebSocket-Key:") {
+                ws_key = line[18..].trim().to_string();
             }
-            let accept_val = test_accept_key(ws_key.as_str());
-            let mut out = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-                accept_val
-            )
-            .into_bytes();
-            // Append an unmasked Text frame directly in the same write!
-            out.extend_from_slice(raw_frame(0x81, None, b"welcome-immediately").as_slice());
-            tcp.write_all(out.as_slice()).await.unwrap();
-            tcp.flush().await.unwrap();
-        });
-
-        let url = format!("ws://127.0.0.1:{}/greet", addr.port());
-        let (mut ws, resp) = connect(url.as_str()).await.unwrap();
-        assert_eq!(resp.status, 101);
-        assert_eq!(
-            ws.read().await.unwrap(),
-            Some(Message::Text("welcome-immediately".to_string()))
-        );
-        server_task.await.unwrap();
+        }
+        let accept_val = test_accept_key(ws_key.as_str());
+        let mut out = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            accept_val
+        )
+        .into_bytes();
+        // Append an unmasked Text frame directly in the same write!
+        out.extend_from_slice(raw_frame(0x81, None, b"welcome-immediately").as_slice());
+        tcp.write_all(out.as_slice()).await.unwrap();
+        tcp.flush().await.unwrap();
     });
+
+    let url = format!("ws://127.0.0.1:{}/greet", addr.port());
+    let (mut ws, resp) = connect(url.as_str()).await.unwrap();
+    assert_eq!(resp.status, 101);
+    assert_eq!(
+        ws.read().await.unwrap(),
+        Some(Message::Text("welcome-immediately".to_string()))
+    );
+    server_task.await.unwrap();
 }
 
 #[test]
-fn config_defaults_url_validation_and_error_traits() {
+async fn config_defaults_url_validation_and_error_traits() {
     let cfg = Config::default();
     assert_eq!(cfg.max_message_size, Some(64 * 1024 * 1024));
     assert_eq!(cfg.max_frame_size, Some(16 * 1024 * 1024));
@@ -580,22 +567,122 @@ fn config_defaults_url_validation_and_error_traits() {
     assert!(proto.to_string().contains("bad frame"));
     assert!(std::error::Error::source(&proto).is_none());
 
-    block_on(async {
-        // Unsupported scheme fails with Error::Url.
-        let bad = connect("http://127.0.0.1:8080/ws").await;
-        assert!(match bad {
+    // Unsupported scheme fails with Error::Url.
+    let bad = connect("http://127.0.0.1:8080/ws").await;
+    assert!(match bad {
+        Err(Error::Url(_)) => true,
+        _ => false,
+    });
+
+    // Verify connect future is Send (can be spawned).
+    let handle = task::spawn(async {
+        let res = connect("ftp://127.0.0.1/ws").await;
+        match res {
             Err(Error::Url(_)) => true,
             _ => false,
-        });
-
-        // Verify connect future is Send (can be spawned).
-        let handle = task::spawn(async {
-            let res = connect("ftp://127.0.0.1/ws").await;
-            match res {
-                Err(Error::Url(_)) => true,
-                _ => false,
-            }
-        });
-        assert!(handle.await.unwrap());
+        }
     });
+    assert!(handle.await.unwrap());
 }
+
+#[test]
+async fn loopback_wss_connect_with_tls() {
+    let id = Identity::from_pkcs8(TEST_EC256_PEM.as_bytes(), TEST_EC256_KEY.as_bytes()).unwrap();
+    let root = Certificate::from_pem(TEST_ROOT_PEM.as_bytes()).unwrap();
+    let acceptor = TlsAcceptor::new(id).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server_task = task::spawn(async move {
+        // Connection 1: client trusts custom root CA.
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let tls1 = acceptor.accept(tcp1).await.unwrap();
+        let mut ws1 = accept(tls1).await.unwrap();
+        if let Some(Message::Text(text)) = ws1.read().await.unwrap() {
+            let reply = format!("tls:{}", text);
+            ws1.send_text(reply.as_str()).await.unwrap();
+        }
+        let _ = ws1.read().await;
+
+        // Connection 2: default client rejects untrusted self-signed root CA.
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let _ = acceptor.accept(tcp2).await;
+    });
+
+    let url = format!("wss://127.0.0.1:{}/secure", port);
+    let mut tls_builder = TlsConnector::builder();
+    tls_builder
+        .add_root_certificate(root)
+        .disable_built_in_roots(true)
+        .request_alpns(&["http/1.1"]);
+    let connector = tls_builder.build().unwrap();
+
+    let (mut client, resp) = WebSocket::connect_with_tls(
+        ClientRequest::new(url.as_str()),
+        Config::default(),
+        connector,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 101);
+    let dbg = format!("{:?}", client);
+    assert!(dbg.contains("WebSocket"));
+    assert!(dbg.contains("Tls"));
+
+    client.send_text("hello wss").await.unwrap();
+    assert_eq!(
+        client.read().await.unwrap(),
+        Some(Message::Text("tls:hello wss".to_string()))
+    );
+    client
+        .close(Some(CloseFrame::new(close_code::NORMAL, "done")))
+        .await
+        .unwrap();
+    let _ = client.read().await;
+
+    // Default connector without custom root CA must fail with Error::Tls and preserve source().
+    let untrusted = connect(url.as_str()).await;
+    match untrusted {
+        Err(err) => {
+            assert!(match &err {
+                Error::Tls(_) => true,
+                _ => false,
+            });
+            assert!(std::error::Error::source(&err).is_some());
+        }
+        Ok(_) => panic!("expected TLS verification failure for untrusted test CA"),
+    }
+
+    server_task.await.unwrap();
+}
+
+const TEST_ROOT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBojCCASigAwIBAgIBATAKBggqhkjOPQQDAzAZMRcwFQYDVQQDEw5uYXZpIHRl
+c3Qgcm9vdDAgFw0yNjExMjQxNTM2MDFaGA8yMTI2MTAzMTE2MzYwMVowGTEXMBUG
+A1UEAxMObmF2aSB0ZXN0IHJvb3QwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAATvFeSS
+IJbf4zQN6hRvpLGrFl1hdfaNQtZs8bG9kYvfLUFedUG7IfuOPdUXTIsqK0Qt13Dc
+GEk/qDSK7tRW3raczmqc38gYQeZNr6DX4TaL1mFPjyNpkLZe3t9ffY74MTijQjBA
+MA4GA1UdDwEB/wQEAwICBDAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRVe16e
+agLHMModiC5gUr2/Mzll1DAKBggqhkjOPQQDAwNoADBlAjEAozzJr8/tMHVgdJ91
+aFLsMhK2XOFFTKwKoAmS5JNJRs+8qgZ2a9nX/rBsIcobWkvTAjAjiUD6gXNbkVy2
+AkcvpsLze7angVcHRC8uu5IpKCMStdWD1sUmv5E9wCsKn+/etv0=
+-----END CERTIFICATE-----";
+
+const TEST_EC256_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBkjCCARigAwIBAgIBAjAKBggqhkjOPQQDAzAZMRcwFQYDVQQDEw5uYXZpIHRl
+c3Qgcm9vdDAgFw0yNjExMjQxNTM2MDFaGA8yMTI2MTAzMTE2MzYwMVowFDESMBAG
+A1UEAxMJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEicc7CVX5
+1ZlO1lqIMjXh1G+N/otazay0OVF/M+/nsY67OwCuE0pWKvJyLi6rQiwC+W13Nk1F
+TRs74+L93/a2Y6NUMFIwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHwYDVR0jBBgwFoAU
+VXtenmoCxzDKHYguYFK9vzM5ZdQwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAAB
+MAoGCCqGSM49BAMDA2gAMGUCMQDcEysx+rwTCL1rDAVl3zfFbpwPSeXxqWYeta7l
++6BJ7x7V4kg2hgh/s7N1hWA4hl4CMGDjD4zHPpIu3ACTGN1g7Ud+Yc3m18SJSfv2
+ZGL+Ul7+RB0Tc5okD1dcAsvZkqo9wg==
+-----END CERTIFICATE-----";
+
+const TEST_EC256_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTd8dIIjuW5S4KY+M
+f0aL+xEx0DcnkK+7ws/gwsXfoLihRANCAASJxzsJVfnVmU7WWogyNeHUb43+i1rN
+rLQ5UX8z7+exjrs7AK4TSlYq8nIuLqtCLAL5bXc2TUVNGzvj4v3f9rZj
+-----END PRIVATE KEY-----";

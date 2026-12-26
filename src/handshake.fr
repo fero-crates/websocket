@@ -23,6 +23,20 @@ pub(crate) fn compute_accept_key(key: &str) -> String {
 }
 
 /// Configuration for a client WebSocket opening handshake.
+///
+/// # Examples
+///
+/// ```fero
+/// use websocket::ClientRequest;
+///
+/// let req = ClientRequest::new("wss://chat.example.com/ws")
+///     .header("Authorization", "Bearer token")
+///     .protocol("chat.v2")
+///     .protocol("chat.v1");
+/// assert_eq!(req.url.as_str(), "wss://chat.example.com/ws");
+/// assert_eq!(req.headers.len(), 1);
+/// assert_eq!(req.protocols.len(), 2);
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientRequest {
     /// Target `ws://` or `wss://` URL.
@@ -45,6 +59,11 @@ impl ClientRequest {
     }
 
     /// Appends a custom HTTP header and returns `self`.
+    ///
+    /// Handshake headers managed by RFC 6455 (`Upgrade`, `Connection`,
+    /// `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, and
+    /// `Sec-WebSocket-Protocol`) are ignored when supplied here; use
+    /// [`ClientRequest::protocol`] to advertise subprotocols.
     pub fn header(mut self, name: &str, value: &str) -> ClientRequest {
         self.headers.push((name.to_string(), value.to_string()));
         self
@@ -310,6 +329,7 @@ pub(crate) fn build_client_request(
             || eq_ignore_ascii_case(k.as_str(), "connection")
             || eq_ignore_ascii_case(k.as_str(), "sec-websocket-key")
             || eq_ignore_ascii_case(k.as_str(), "sec-websocket-version")
+            || eq_ignore_ascii_case(k.as_str(), "sec-websocket-protocol")
         {
             continue;
         }
@@ -339,7 +359,7 @@ pub(crate) fn parse_server_response(
         return Err(Error::Handshake("empty HTTP response".to_string()));
     }
     let status_line = lines[0];
-    if !status_line.starts_with("HTTP/1.1 ") && !status_line.starts_with("HTTP/1.0 ") {
+    if !status_line.starts_with("HTTP/1.1 ") {
         return Err(Error::Handshake(
             format!(
             "invalid HTTP status line: {}",
@@ -348,7 +368,7 @@ pub(crate) fn parse_server_response(
         ));
     }
     let rest = &status_line[9..];
-    if rest.len() < 3 {
+    if rest.len() < 3 || (rest.len() > 3 && rest.as_bytes()[3] != b' ') {
         return Err(Error::Handshake(
             format!(
             "invalid HTTP status code in: {}",
@@ -588,7 +608,10 @@ pub(crate) fn build_http_error_response(status: u16, extra_header: &str, body: &
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_accept_key, parse_client_request, parse_server_response};
+    use super::{
+        ClientRequest, build_client_request, compute_accept_key, parse_client_request,
+        parse_server_response,
+    };
 
     #[test]
     fn rfc6455_accept_key_vector() {
@@ -608,6 +631,31 @@ mod tests {
     }
 
     #[test]
+    fn build_client_request_filters_managed_headers() {
+        let req = ClientRequest::new("ws://example.com/ws")
+            .header("Upgrade", "h2c")
+            .header("Connection", "close")
+            .header("Sec-WebSocket-Key", "forged")
+            .header("Sec-WebSocket-Version", "8")
+            .header("Sec-WebSocket-Protocol", "forged-proto")
+            .header("X-Custom", "ok")
+            .protocol("chat.v1");
+        let raw =
+            build_client_request(&req, "/ws", "example.com", "dGhlIHNhbXBsZSBub25jZQ==").unwrap();
+        let text = std::str::from_utf8(raw.as_slice()).unwrap();
+        assert!(text.contains("Upgrade: websocket\r\n"));
+        assert!(!text.contains("h2c"));
+        assert!(text.contains("Connection: Upgrade\r\n"));
+        assert!(!text.contains("close"));
+        assert!(text.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"));
+        assert!(!text.contains("forged"));
+        assert!(text.contains("Sec-WebSocket-Version: 13\r\n"));
+        assert!(text.contains("Sec-WebSocket-Protocol: chat.v1\r\n"));
+        assert!(!text.contains("forged-proto"));
+        assert!(text.contains("X-Custom: ok\r\n"));
+    }
+
+    #[test]
     fn parse_valid_and_invalid_server_response() {
         let accept = compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
         let ok_raw = format!(
@@ -618,6 +666,13 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status, 101);
         assert_eq!(resp.protocol(), Some("chat"));
+
+        // HTTP/1.0 101 must be rejected per RFC 6455 section 4.1.
+        let http10_raw = format!(
+            "HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}",
+            accept
+        );
+        assert!(parse_server_response(http10_raw.as_bytes(), accept.as_str(), &[]).is_err());
 
         // Wrong accept key must be rejected.
         let bad_raw = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong";

@@ -1,64 +1,40 @@
 //! Error types for WebSocket connections and handshakes.
 
-use std::{
-    fmt::{self, Debug, Display, Formatter},
-    io,
-};
+use std::io;
+
+use errors::Error;
 
 /// Errors that can occur during a WebSocket handshake or connection.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum Error {
     /// An underlying transport I/O error.
-    Io(io::Error),
+    #[error("I/O error: {0}")]
+    Io(
+        #[from]
+        io::Error,
+    ),
     /// A WebSocket framing or protocol violation (RFC 6455).
+    #[error("protocol error: {0}")]
     Protocol(String),
     /// An HTTP upgrade handshake failure or rejection.
+    #[error("handshake error: {0}")]
     Handshake(String),
     /// An invalid or unsupported WebSocket URL.
+    #[error("URL error: {0}")]
     Url(String),
     /// A TLS configuration or handshake error.
-    Tls(tls::Error),
+    #[error("TLS error: {0}")]
+    Tls(
+        #[from]
+        tls::Error,
+    ),
     /// Invalid UTF-8 in a text message or close frame reason.
+    #[error("invalid UTF-8 sequence")]
     Utf8,
     /// A frame or message exceeded the configured size limit.
+    #[error("capacity limit exceeded: {0}")]
     Capacity(String),
     /// Attempted to send after the connection was already closed.
+    #[error("connection already closed")]
     AlreadyClosed,
-}
-
-impl Display for Error {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        match self {
-            Error::Io(e) => f.write_fmt(format_args!("I/O error: {}", e)),
-            Error::Protocol(msg) => f.write_fmt(format_args!("protocol error: {}", msg)),
-            Error::Handshake(msg) => f.write_fmt(format_args!("handshake error: {}", msg)),
-            Error::Url(msg) => f.write_fmt(format_args!("URL error: {}", msg)),
-            Error::Tls(e) => f.write_fmt(format_args!("TLS error: {}", e)),
-            Error::Utf8 => f.write_str("invalid UTF-8 sequence"),
-            Error::Capacity(msg) => f.write_fmt(format_args!("capacity limit exceeded: {}", msg)),
-            Error::AlreadyClosed => f.write_str("connection already closed"),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io(e) => Some(e),
-            Error::Tls(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(e: io::Error) -> Error {
-        Error::Io(e)
-    }
-}
-
-impl From<tls::Error> for Error {
-    fn from(e: tls::Error) -> Error {
-        Error::Tls(e)
-    }
 }
